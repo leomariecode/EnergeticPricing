@@ -124,18 +124,22 @@ def load_data(
 # ----------------------------------------------------------------------
 # Météo (Open-Meteo)
 # ----------------------------------------------------------------------
-def load_meteo_all(start: str, end: str) -> pd.DataFrame:
+def load_meteo_all(start: str, end: str, source: str = "observed") -> pd.DataFrame:
     # Météo horaire à la préfecture de chaque département, avec sa population
-    # (poids de la moyenne nationale).
+    # (poids de la moyenne nationale) et sa région.
+    # source="observed" : météo réalisée (ERA5) ; "forecast" : prévue 48 h avant
+    # l'heure visée, donc toujours connue avant l'enchère (depuis METEO_FC_START).
+    load_dep = {"observed": load_meteo_dep, "forecast": load_meteo_forecast_dep}[source]
     geo = DATA_DIR / "Geographie"
     pop = pd.read_csv(geo / "donnees_departements.csv", sep=";", dtype={"DEP": str})
+    region = pop.set_index("DEP")["REG"].astype(str)
     pop = pop.set_index("DEP")["PMUN"].astype(float)
     pref = pd.read_csv(geo / "prefectures_france.csv", dtype={"code_dept": str}).set_index("code_dept")
 
     parts = []
     for i, code in enumerate(DEP_CODES, start=1):
-        d = load_meteo_dep(code, pref.at[code, "latitude"], pref.at[code, "longitude"], start, end)
-        parts.append(d.assign(code=code, population=pop[code]))
+        d = load_dep(code, pref.at[code, "latitude"], pref.at[code, "longitude"], start, end)
+        parts.append(d.assign(code=code, population=pop[code], region=region[code]))
         if i % 16 == 0:
             print(f"[meteo] {i}/{len(DEP_CODES)} départements")
     return pd.concat(parts, ignore_index=True)
@@ -156,24 +160,47 @@ def load_meteo_dep(code: str, lat: float, lon: float, start: str, end: str) -> p
         if hi > cutoff:
             chunks.append(_fetch_meteo("https://api.open-meteo.com/v1/forecast", lat, lon,
                                        max(lo, cutoff + pd.Timedelta(days=1)), hi))
-        df = pd.concat(chunks).set_index("time").sort_index().asfreq("h")
-        # Rayonnement et pluie sont datés de la FIN de l'heure (moyenne / cumul de l'heure
-        # précédente), les prix du DÉBUT : on recale d'une heure.
-        df[PRECEDING_HOUR_VARS] = df[PRECEDING_HOUR_VARS].shift(-1)
-        df = df.reset_index().dropna(how="all", subset=METEO_VARS)
         print(f"[meteo] dep {code} : {s} -> {e} téléchargé")
-        return _clip_days(to_paris_naive(df), s, e)
+        return _finalize_meteo(pd.concat(chunks), s, e)
 
     return cached_series(METEO_CACHE_DIR, f"dep_{code}", start, end, fetch,
                          settle_days=ARCHIVE_LAG_DAYS + 1, ttl=METEO_TTL)
 
 
+def _finalize_meteo(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+    df = df.set_index("time").sort_index().asfreq("h")
+    # Rayonnement et pluie sont datés de la FIN de l'heure (moyenne / cumul de l'heure
+    # précédente), les prix du DÉBUT : on recale d'une heure.
+    df[PRECEDING_HOUR_VARS] = df[PRECEDING_HOUR_VARS].shift(-1)
+    df = df.reset_index().dropna(how="all", subset=METEO_VARS)
+    return _clip_days(to_paris_naive(df), start, end)
+
+
+# Archive des prévisions passées d'Open-Meteo : complète à partir de février 2024.
+METEO_FC_START = "2024-02-01"
+
+
+def load_meteo_forecast_dep(code: str, lat: float, lon: float, start: str, end: str) -> pd.DataFrame:
+    # Prévision émise ~48 h avant chaque heure. Pour le jour J, elle date au plus tard
+    # de J-2 au soir : connue avant l'enchère de J-1 midi. (La prévision à 24 h ne le
+    # serait que pour les premières heures de J.)
+    def fetch(s, e):
+        df = _fetch_meteo("https://previous-runs-api.open-meteo.com/v1/forecast", lat, lon,
+                          pd.Timestamp(s) - pd.Timedelta(days=1),
+                          pd.Timestamp(e) + pd.Timedelta(days=1), suffix="_previous_day2")
+        print(f"[meteo prévue] dep {code} : {s} -> {e} téléchargé")
+        return _finalize_meteo(df, s, e)
+
+    return cached_series(CACHE_DIR / "meteo_forecast", f"dep_{code}", start, end, fetch,
+                         settle_days=3, ttl=METEO_TTL)
+
+
 def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
-                 max_retries: int = 60) -> pd.DataFrame:
+                 suffix: str = "", max_retries: int = 60) -> pd.DataFrame:
     params = {
         "latitude": lat, "longitude": lon,
         "start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}",
-        "hourly": ",".join(METEO_VARS), "timezone": "GMT",
+        "hourly": ",".join(v + suffix for v in METEO_VARS), "timezone": "GMT",
     }
     for attempt in range(1, max_retries + 1):
         try:
@@ -184,7 +211,7 @@ def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
             if r.status_code == 200:
                 df = pd.DataFrame(r.json()["hourly"])
                 df["time"] = pd.to_datetime(df["time"], utc=True)
-                return df
+                return df.rename(columns={v + suffix: v for v in METEO_VARS})
             if r.status_code != 429 and r.status_code < 500:
                 raise RuntimeError(f"[meteo] HTTP {r.status_code} : {r.text}")
             # Quotas gratuits par minute / heure / jour : le message dit lequel.
@@ -279,6 +306,37 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
     df = cached_series(ENTSOE_CACHE_DIR, f"load_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS,
                        chunk_days=ENTSOE_CHUNK_DAYS)
     return df if "load_forecast" in df else df.assign(load_forecast=pd.Series(dtype=float))
+
+
+# Codes ENTSO-E des filières renouvelables variables.
+RENEWABLE_PSR = {"solar": ("B16",), "wind": ("B18", "B19")}  # B18 = éolien en mer
+
+
+def load_renewable_generation(start: str, end: str) -> pd.DataFrame:
+    # Production RÉALISÉE ('time, solar_actual, wind_actual', MW, horaire). Sert de cible
+    # au modèle de production, jamais de feature : inconnue avant l'enchère.
+    out = pd.DataFrame({"time": _time_index(start, end, "1h")})
+    for kind, codes in RENEWABLE_PSR.items():
+        total = None
+        for psr in codes:
+            def fetch(s, e):
+                print(f"[entsoe] production {kind} {psr} : {s} -> {e}")
+                lo, hi = _bounds(s, e)
+                g = _entsoe_query("query_generation", "FR", start=lo, end=hi, psr_type=psr)
+                if g is None:
+                    return pd.DataFrame()
+                g = g.iloc[:, 0] if isinstance(g, pd.DataFrame) else g
+                return _entsoe_frame(g.rename("mw"), "1h", s, e).dropna()
+
+            df = cached_series(ENTSOE_CACHE_DIR, f"generation_{psr}", start, end, fetch,
+                               ENTSOE_SETTLE_DAYS, chunk_days=ENTSOE_CHUNK_DAYS)
+            if "mw" not in df:
+                continue
+            mw = out[["time"]].merge(df, on="time", how="left")["mw"]
+            # L'éolien en mer n'existe que depuis 2022 : absent = 0, si l'autre est publié.
+            total = mw if total is None else total.add(mw, fill_value=0.0)
+        out[f"{kind}_actual"] = total if total is not None else float("nan")
+    return out
 
 
 # ----------------------------------------------------------------------

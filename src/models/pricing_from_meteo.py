@@ -584,7 +584,10 @@ def _prepare_features(
     data: pd.DataFrame,
     drop_missing_price: bool = False,
     meteo_mode: str = "department",
+    renewables: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
+    # renewables : 'solar_estimate', 'wind_estimate' (MW) indexés par time, issus du
+    # modèle de production (cf. renewables.py). Sinon, estimation par formule.
     # Agrégation par pas de temps. La météo est traitée selon meteo_mode (cf. _aggregate_meteo) :
     # 'department' garde la valeur par département (96x5 colonnes), 'national' agrège en
     # une moyenne pondérée population. Le prix et les prévisions ENTSO-E (nationaux,
@@ -609,6 +612,9 @@ def _prepare_features(
     potential = _renewable_potential(data)
     if potential is not None:
         df = df.merge(potential, on="time", how="left")
+    if renewables is not None:
+        df = df.drop(columns=list(renewables.columns), errors="ignore")
+        df = df.merge(renewables.rename_axis("time").reset_index(), on="time", how="left")
 
     df["time"] = pd.to_datetime(df["time"])
     df = df.sort_values("time").reset_index(drop=True)
