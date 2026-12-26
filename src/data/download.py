@@ -1,6 +1,7 @@
 """Télécharge toutes les données dans data/cache/ (reprend où il s'était arrêté).
 
-    python -m src.data.download [--start 2023-01-01] [--end AAAA-MM-JJ] [--nuclear]
+    python -m src.data.download [--start 2015-01-05] [--end AAAA-MM-JJ]
+                                [--freq 15min] [--nuclear] [--neighbours]
 """
 import argparse
 import sys
@@ -33,21 +34,24 @@ def download_registry() -> None:
 def main() -> int:
     yesterday = pd.Timestamp.now().normalize() - pd.Timedelta(days=1)
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--start", default="2023-01-01")
+    ap.add_argument("--start", default="2015-01-05")
     ap.add_argument("--end", default=f"{yesterday:%Y-%m-%d}")
+    ap.add_argument("--freq", choices=loader.SUPPORTED_FREQS, default="1h")
     ap.add_argument("--nuclear", action="store_true", help="ajoute le nucléaire (~20 min)")
+    ap.add_argument("--neighbours", action="store_true", help="ajoute les prix voisins (fuite)")
     a = ap.parse_args()
 
     steps = {
         "registre des installations": download_registry,
-        "gaz TTF": lambda: loader.load_gas_price(a.start, a.end),
-        "prix FR": lambda: loader.load_entsoe_data(a.start, a.end),
-        "prévisions ENTSO-E": lambda: loader.load_entsoe_forecasts(a.start, a.end),
-        "prix voisins": lambda: loader.load_entsoe_neighbour_prices(a.start, a.end),
+        "gaz TTF": lambda: loader.load_gas_price(a.start, a.end, a.freq),
+        "prix FR": lambda: loader.load_entsoe_data(a.start, a.end, a.freq),
+        "prévisions ENTSO-E": lambda: loader.load_entsoe_forecasts(a.start, a.end, a.freq),
         "météo": lambda: loader.load_meteo_all(a.start, a.end),
     }
+    if a.neighbours:
+        steps["prix voisins"] = lambda: loader.load_entsoe_neighbour_prices(a.start, a.end, a.freq)
     if a.nuclear:
-        steps["nucléaire"] = lambda: loader.load_nuclear_features(a.start, a.end)
+        steps["nucléaire"] = lambda: loader.load_nuclear_features(a.start, a.end, a.freq)
 
     failed = []
     for name, step in steps.items():

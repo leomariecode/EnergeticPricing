@@ -100,3 +100,15 @@ def test_missing_key_is_explicit(monkeypatch):
     monkeypatch.delenv("ENTSOE_API_KEY", raising=False)
     with pytest.raises(RuntimeError, match="ENTSO-E"):
         loader._entsoe_client()
+
+
+def test_cache_chunks_leave_no_gap(tmp_path):
+    src = Source("2030-01-01")
+    kw = dict(now=NOW, chunk_days=10)
+    cached_series(tmp_path, "k", "2026-03-01", "2026-03-31", src, 2, **kw)
+    out = cached_series(tmp_path, "k", "2026-01-01", "2026-05-31", src, 2, **kw)
+    assert (out["time"].diff().dropna() == pd.Timedelta(hours=1)).all()
+    assert out["time"].iloc[0] == pd.Timestamp("2026-01-01")
+    n = len(src.calls)
+    cached_series(tmp_path, "k", "2026-01-01", "2026-05-31", src, 2, **kw)
+    assert len(src.calls) == n

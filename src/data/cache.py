@@ -25,6 +25,25 @@ def to_paris_naive(df: pd.DataFrame) -> pd.DataFrame:
     return out.groupby("time", as_index=False).mean()
 
 
+def _chunks(todo, meta, chunk_days):
+    # Découpe chaque plage en s'éloignant toujours du stock : à rebours pour la partie
+    # antérieure, dans l'ordre pour la suite.
+    for lo, hi in todo:
+        is_head = meta is not None and hi < meta["start"]
+        step = (chunk_days or (hi - lo).days + 1) * DAY
+        parts = []
+        if is_head:
+            while hi >= lo:
+                parts.append((max(lo, hi - step + DAY), hi))
+                hi = hi - step
+        else:
+            while lo <= hi:
+                parts.append((lo, min(hi, lo + step - DAY)))
+                lo = lo + step
+        for a, b in parts:
+            yield a, b, is_head
+
+
 def cached_series(
     cache_dir: Path,
     key: str,
@@ -34,12 +53,14 @@ def cached_series(
     settle_days: int,
     ttl: pd.Timedelta = pd.Timedelta(0),
     now: pd.Timestamp | None = None,
+    chunk_days: int | None = None,
 ) -> pd.DataFrame:
     """Renvoie la série sur [start, end] (jours inclus), en ne téléchargeant que le manquant.
 
     fetch(start, end) -> DataFrame avec 'time' (Paris, sans fuseau) ; peut être vide.
     settle_days : âge (jours) à partir duquel une donnée est considérée définitive.
     ttl : durée pendant laquelle la partie provisoire est réutilisée telle quelle.
+    chunk_days : télécharge par tranches, enregistrées une à une (reprise possible).
     """
     now = pd.Timestamp.now() if now is None else now
     s, e = pd.Timestamp(start).normalize(), pd.Timestamp(end).normalize()
@@ -61,14 +82,19 @@ def cached_series(
         if e > meta["settled"] and not fresh:
             todo.append((meta["settled"] + DAY, e))
 
-    for lo, hi in todo:
+    skip = None
+    for lo, hi, is_head in _chunks(todo, meta, chunk_days):
+        if skip == is_head:
+            continue
         new = fetch(f"{lo:%Y-%m-%d}", f"{hi:%Y-%m-%d}")
         if new is None or new.empty:
-            continue  # rien reçu : on ne marque rien comme acquis
-        is_head = meta is not None and hi < meta["start"]
-        # Définitif = assez ancien ET réellement reçu (dernier jour reçu exclu, il
-        # peut être incomplet).
-        last_full = new["time"].max().normalize() - DAY
+            # Rien reçu : rien n'est acquis. Si un stock existe, on n'avance pas plus
+            # loin de ce côté, pour ne pas y laisser de trou.
+            skip = is_head if store is not None else None
+            continue
+        # Définitif = assez ancien ET réellement reçu en entier (jusqu'à 23 h).
+        last = new["time"].max()
+        last_full = last.normalize() if last.hour == 23 else last.normalize() - DAY
         settled = min(hi, now.normalize() - settle_days * DAY, last_full)
         store = new if store is None else pd.concat([store, new], ignore_index=True)
         store = (store.drop_duplicates("time", keep="last")

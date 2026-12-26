@@ -72,7 +72,7 @@ python -m venv .venv
 .venv\Scripts\activate          # Linux / macOS: source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env            # add your ENTSO-E API key (free, on request)
-python -m src.data.download --nuclear  # resumable; Open-Meteo free quotas make it slow
+python -m src.data.download --start 2023-01-01 --nuclear --neighbours  # resumable; Open-Meteo free quotas make it slow
 python -m pytest tests
 python experiments/run_ablations.py   # ~1 h the first time (downloads are cached)
 python reports/build_report.py

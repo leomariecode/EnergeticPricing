@@ -17,7 +17,7 @@ from entsoe.exceptions import NoMatchingDataError
 from src.data.cache import cached_series, to_paris_naive
 
 DATA_DIR = Path("data")
-CACHE_DIR = DATA_DIR / "cache" / "v2"
+CACHE_DIR = DATA_DIR / "cache"
 METEO_CACHE_DIR = CACHE_DIR / "meteo"
 ENTSOE_CACHE_DIR = CACHE_DIR / "entsoe"
 GAS_CACHE_DIR = CACHE_DIR / "gas"
@@ -38,6 +38,7 @@ PRECEDING_HOUR_VARS = ["shortwave_radiation", "precipitation"]
 
 ARCHIVE_LAG_DAYS = 6       # marge de sécurité sur le délai ~5j d'Open-Meteo archive
 ENTSOE_SETTLE_DAYS = 2     # au-delà, prix et prévisions ENTSO-E ne bougent plus
+ENTSOE_CHUNK_DAYS = 120    # téléchargement par tranches de 4 mois
 METEO_TTL = pd.Timedelta(hours=3)  # durée de vie d'une prévision météo en cache
 
 # Clé API ENTSO-E (Transparency Platform) : lue dans l'environnement, ou dans un
@@ -51,7 +52,24 @@ def _entsoe_client() -> EntsoePandasClient:
         raise RuntimeError(
             "Clé ENTSO-E absente : copier .env.example en .env et renseigner ENTSOE_API_KEY."
         )
-    return EntsoePandasClient(api_key=token)
+    return EntsoePandasClient(api_key=token, timeout=90)
+
+
+def _entsoe_query(method: str, *args, attempts: int = 8, **kwargs):
+    # Appel ENTSO-E avec délai maximal et nouvelles tentatives : l'API a des pannes.
+    # Renvoie None si rien n'est publié sur la plage.
+    for i in range(1, attempts + 1):
+        try:
+            return getattr(_entsoe_client(), method)(*args, **kwargs)
+        except NoMatchingDataError:
+            return None
+        except requests.RequestException as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            if (status is not None and status < 500 and status != 429) or i == attempts:
+                raise
+            wait = min(30 * i, 180)
+            print(f"[entsoe] {type(exc).__name__} — essai {i}/{attempts}, attente {wait}s", flush=True)
+            time.sleep(wait)
 
 
 def _bounds(start: str, end: str):
@@ -151,7 +169,7 @@ def load_meteo_dep(code: str, lat: float, lon: float, start: str, end: str) -> p
 
 
 def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
-                 max_retries: int = 20) -> pd.DataFrame:
+                 max_retries: int = 60) -> pd.DataFrame:
     params = {
         "latitude": lat, "longitude": lon,
         "start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}",
@@ -170,7 +188,8 @@ def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
             if r.status_code != 429 and r.status_code < 500:
                 raise RuntimeError(f"[meteo] HTTP {r.status_code} : {r.text}")
             # Quotas gratuits par minute / heure / jour : le message dit lequel.
-            wait, why = (65 if "inutely" in r.text else 300), f"HTTP {r.status_code} {r.text[:120]}"
+            wait = 65 if "inutely" in r.text else 1800 if "aily" in r.text else 300
+            why = f"HTTP {r.status_code} {r.text[:120]}"
         print(f"[meteo] {why} — essai {attempt}/{max_retries}, attente {wait}s", flush=True)
         time.sleep(wait)
     raise RuntimeError(f"[meteo] échec après {max_retries} essais. Relancer : le cache reprend.")
@@ -207,9 +226,8 @@ def _entsoe_frame(s: pd.Series | pd.DataFrame, freq: str, start: str, end: str) 
 def _query_day_ahead(zone: str, col: str, freq: str, start: str, end: str) -> pd.DataFrame:
     print(f"[entsoe] prix day-ahead {zone} : {start} -> {end}")
     lo, hi = _bounds(start, end)
-    try:
-        s = _entsoe_client().query_day_ahead_prices(zone, start=lo, end=hi)
-    except NoMatchingDataError:
+    s = _entsoe_query("query_day_ahead_prices", zone, start=lo, end=hi)
+    if s is None:
         print(f"[entsoe] {zone} : aucune donnée publiée sur cette plage")
         return pd.DataFrame()
     return _entsoe_frame(s.rename(col), freq, start, end).dropna()
@@ -220,6 +238,7 @@ def load_entsoe_data(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
     df = cached_series(
         ENTSOE_CACHE_DIR, f"prices_{freq}", start, end,
         lambda s, e: _query_day_ahead("FR", "price", freq, s, e), ENTSOE_SETTLE_DAYS,
+        chunk_days=ENTSOE_CHUNK_DAYS,
     )
     return df if "price" in df else df.assign(price=pd.Series(dtype=float))
 
@@ -236,6 +255,7 @@ def load_entsoe_neighbour_prices(start: str, end: str, freq: str = "1h") -> pd.D
         df = cached_series(
             ENTSOE_CACHE_DIR, f"prices_{suffix}_{freq}", start, end,
             lambda s, e: _query_day_ahead(zone, col, freq, s, e), ENTSOE_SETTLE_DAYS,
+            chunk_days=ENTSOE_CHUNK_DAYS,
         )
         if col in df:
             out = out.merge(df, on="time", how="left")
@@ -250,9 +270,8 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
     def fetch_load(s, e):
         print(f"[entsoe] prévision de consommation : {s} -> {e}")
         lo, hi = _bounds(s, e)
-        try:
-            x = _entsoe_client().query_load_forecast("FR", start=lo, end=hi)
-        except NoMatchingDataError:
+        x = _entsoe_query("query_load_forecast", "FR", start=lo, end=hi)
+        if x is None:
             return pd.DataFrame()
         x = x.iloc[:, 0] if isinstance(x, pd.DataFrame) else x
         return _entsoe_frame(x.rename("load_forecast"), freq, s, e).dropna()
@@ -260,9 +279,8 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
     def fetch_ws(s, e):
         print(f"[entsoe] prévision éolien + solaire : {s} -> {e}")
         lo, hi = _bounds(s, e)
-        try:
-            x = _entsoe_client().query_wind_and_solar_forecast("FR", start=lo, end=hi)
-        except NoMatchingDataError:
+        x = _entsoe_query("query_wind_and_solar_forecast", "FR", start=lo, end=hi)
+        if x is None:
             return pd.DataFrame()
         wind = x[[c for c in x.columns if "wind" in c.lower()]].sum(axis=1, min_count=1)
         solar = x[[c for c in x.columns if "solar" in c.lower()]].sum(axis=1, min_count=1)
@@ -273,7 +291,8 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
 
     out = pd.DataFrame({"time": _time_index(start, end, freq)})
     for key, fetch in (("load", fetch_load), ("wind_solar", fetch_ws)):
-        df = cached_series(ENTSOE_CACHE_DIR, f"{key}_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS)
+        df = cached_series(ENTSOE_CACHE_DIR, f"{key}_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS,
+                           chunk_days=ENTSOE_CHUNK_DAYS)
         out = out.merge(df, on="time", how="left")
     for col in ("load_forecast", "wind_forecast", "solar_forecast"):
         if col not in out:
@@ -378,15 +397,15 @@ def _nuclear_generation_daily(start: str, end: str) -> pd.Series | None:
     def fetch(s, e):
         print(f"[nucleaire] production : {s} -> {e}")
         lo, hi = _bounds(s, e)
-        try:
-            g = _entsoe_client().query_generation("FR", start=lo, end=hi, psr_type="B14")
-        except NoMatchingDataError:
+        g = _entsoe_query("query_generation", "FR", start=lo, end=hi, psr_type="B14")
+        if g is None:
             return pd.DataFrame()
         g = g.iloc[:, 0] if isinstance(g, pd.DataFrame) else g
         return _entsoe_frame(g.rename("nuclear_gen"), "1h", s, e).dropna()
 
     first = f"{pd.Timestamp(start) - pd.Timedelta(days=10):%Y-%m-%d}"
-    df = cached_series(NUCLEAR_CACHE_DIR, "generation", first, end, fetch, ENTSOE_SETTLE_DAYS)
+    df = cached_series(NUCLEAR_CACHE_DIR, "generation", first, end, fetch, ENTSOE_SETTLE_DAYS,
+                       chunk_days=ENTSOE_CHUNK_DAYS)
     return None if df.empty else df.set_index("time")["nuclear_gen"].resample("D").mean()
 
 
@@ -422,7 +441,6 @@ def _nuclear_planned_unavailability(start: str, end: str) -> pd.Series | None:
 def _fetch_nuclear_unavailability_messages(start: str, end: str) -> pd.DataFrame | None:
     # Requêtes mois par mois (l'API plafonne le nombre de documents par appel et
     # répond lentement) ; chaque mois est mis en cache pour pouvoir reprendre.
-    client = _entsoe_client()
     month_dir = NUCLEAR_CACHE_DIR / "unavail_months"
     month_dir.mkdir(parents=True, exist_ok=True)
     months = pd.date_range(pd.Timestamp(start).replace(day=1), end, freq="MS")
@@ -435,14 +453,16 @@ def _fetch_nuclear_unavailability_messages(start: str, end: str) -> pd.DataFrame
         m1 = m0 + pd.offsets.MonthBegin(1)
         print(f"[load_nuclear] Indisponibilités {m0:%Y-%m}")
         try:
-            u = client.query_unavailability_of_generation_units(
-                "FR", start=pd.Timestamp(m0, tz="Europe/Paris"),
+            u = _entsoe_query(
+                "query_unavailability_of_generation_units", "FR", start=pd.Timestamp(m0, tz="Europe/Paris"),
                 end=pd.Timestamp(m1, tz="Europe/Paris"), docstatus=None,
             )
         except Exception as exc:
             # Un mois manquant se lirait "aucun arrêt" : on renonce à la feature.
             print(f"[load_nuclear] {m0:%Y-%m} en échec ({exc}) -> arrêts planifiés ignorés, relancer")
             return None
+        if u is None:
+            continue
         nuclear = u[u["plant_type"] == "Nuclear"].reset_index()
         if m1 <= pd.Timestamp.today().normalize():  # mois en cours : pas de cache (incomplet)
             nuclear.to_pickle(month_path)
