@@ -1,28 +1,26 @@
-# Dépendances directes du projet (Python 3.12). Les transitives sont résolues par pip.
+# Python 3.12. Versions testées ; les dépendances transitives sont résolues par pip.
 
-# --- Données / calcul ---
-numpy
-pandas
-pyarrow         # moteur parquet pour les caches de src/data/loader.py
-scikit-learn
-holidays
+# Données / calcul
+numpy==2.5.5
+pandas==3.1.2
+pyarrow==27.0.0
+scikit-learn==1.10.0
+holidays==0.111
 
-# --- Sources de données externes ---
-requests        # Open-Meteo (archive ERA5 + forecast)
-entsoe-py       # prix day-ahead, prévisions de charge / éolien / solaire
-yfinance        # prix du gaz TTF
-python-dotenv   # lecture de la clé ENTSO-E depuis .env
-shapely         # géométrie des départements (fallback des coordonnées)
+# Sources externes (Open-Meteo, ENTSO-E, Yahoo Finance)
+requests==2.34.2
+entsoe-py==1.0.0
+yfinance==1.9.0
+curl_cffi==0.17.1
+certifi==2026.11.20
+python-dotenv==1.2.5
 
-# --- Modèles ---
-lightgbm
-joblib
+# Modèles
+lightgbm==4.7.0
+joblib==1.6.0
 
-# --- Optionnel : modèle TFT (src/models/tft.py) ---
-# torch
-# lightning
-# pytorch-forecasting
-
-# --- Visualisation / notebooks ---
-matplotlib
-ipykernel
+# Figures, rapport, notebook, tests
+matplotlib==3.11.2
+reportlab==5.2.0
+ipykernel==7.4.0
+pytest==9.2.0

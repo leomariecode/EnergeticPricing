@@ -9,11 +9,10 @@ envEnergyPricing/
 data/*
 !data/Geographie/
 
-# Artefacts d'entraînement (modèles sérialisés, logs Lightning)
+# Artefacts d'entraînement (modèles sérialisés)
 *.pkl
 results/models/
 experiments/_runs/
-lightning_logs/
 
 # Python
 __pycache__/

@@ -1,0 +1,102 @@
+import pandas as pd
+import pytest
+
+from src.data import loader
+from src.data.cache import cached_series, to_paris_naive
+
+NOW = pd.Timestamp("2026-06-15 10:00")
+
+
+class Source:
+    """Fausse API : sert l'horaire jusqu'à `available`, et note les appels."""
+
+    def __init__(self, available):
+        self.available, self.calls, self.value = pd.Timestamp(available), [], 1.0
+
+    def __call__(self, s, e):
+        self.calls.append((s, e))
+        t = pd.date_range(s, pd.Timestamp(e) + pd.Timedelta(hours=23), freq="h").as_unit("ns")
+        return pd.DataFrame({"time": t[t <= self.available], "x": self.value})
+
+
+def test_cache_partial_day_is_refetched(tmp_path):
+    src = Source("2026-06-15 23:00")
+    get = lambda: cached_series(tmp_path, "k", "2026-06-01", "2026-06-16", src, 2, now=NOW)
+    assert get()["time"].max() == pd.Timestamp("2026-06-15 23:00")
+    src.available = pd.Timestamp("2026-06-16 23:00")  # le prix de demain est publié
+    assert get()["time"].max() == pd.Timestamp("2026-06-16 23:00")
+    assert src.calls[1] == ("2026-06-14", "2026-06-16")  # seule la fin est redemandée
+
+
+def test_cache_settled_range_is_not_refetched(tmp_path):
+    src = Source("2030-01-01")
+    cached_series(tmp_path, "k", "2026-01-01", "2026-06-10", src, 2, now=NOW)
+    out = cached_series(tmp_path, "k", "2026-02-01", "2026-03-01", src, 2, now=NOW)
+    assert len(src.calls) == 1 and len(out) == 29 * 24
+
+
+def test_cache_extends_both_ways_without_gap(tmp_path):
+    src = Source("2030-01-01")
+    cached_series(tmp_path, "k", "2026-03-01", "2026-03-31", src, 2, now=NOW)
+    out = cached_series(tmp_path, "k", "2026-02-01", "2026-05-31", src, 2, now=NOW)
+    assert (out["time"].diff().dropna() == pd.Timedelta(hours=1)).all()
+    assert out["time"].iloc[0] == pd.Timestamp("2026-02-01")
+
+
+def test_cache_ttl_and_failed_fetch(tmp_path):
+    src = Source("2030-01-01")
+    ttl = pd.Timedelta(hours=3)
+    args = (tmp_path, "k", "2026-06-10", "2026-06-17")
+    cached_series(*args, src, 7, ttl, now=NOW)
+    cached_series(*args, src, 7, ttl, now=NOW + pd.Timedelta(hours=1))
+    assert len(src.calls) == 1
+    src.value = 2.0
+    out = cached_series(*args, src, 7, ttl, now=NOW + pd.Timedelta(hours=4))
+    assert (out["x"] == 2.0).all()
+    out = cached_series(*args, lambda s, e: pd.DataFrame(), 7, ttl, now=NOW + pd.Timedelta(days=1))
+    assert len(out) == 8 * 24  # une API vide n'efface rien
+
+
+def test_paris_time_handles_dst():
+    utc = pd.DataFrame({"time": pd.to_datetime(
+        ["2024-01-15 12:00", "2024-07-15 12:00", "2024-10-27 00:00", "2024-10-27 01:00"], utc=True),
+        "x": [1.0, 2.0, 10.0, 20.0]})
+    out = to_paris_naive(utc).set_index("time")["x"]
+    assert out[pd.Timestamp("2024-01-15 13:00")] == 1.0
+    assert out[pd.Timestamp("2024-07-15 14:00")] == 2.0
+    assert out[pd.Timestamp("2024-10-27 02:00")] == 15.0  # heure doublée : moyenne
+
+
+def test_capacity_does_not_leak_between_departments(tmp_path, monkeypatch):
+    csv = tmp_path / "reg.csv"
+    csv.write_text(
+        "codedepartement;filiere;puismaxinstallee;datemiseenservice_date\n"
+        "05;Eolien;100000;2010-01-01\n05;Eolien;50000;2015-01-01\n"
+        "06;Solaire;2000;2011-01-01\n06;Solaire;3000;2016-01-01\n", encoding="utf-8")
+    monkeypatch.setattr(loader, "REGISTRY_PATH", csv)
+    cap = loader.load_installed_capacity()
+    last = cap.groupby("code").last()
+    assert last.loc["05", "wind_capacity"] == 150 and last.loc["05", "solar_capacity"] == 0
+    assert last.loc["06", "wind_capacity"] == 0 and last.loc["06", "solar_capacity"] == 5
+
+
+def test_radiation_is_labelled_by_hour_start(tmp_path, monkeypatch):
+    def fake(url, lat, lon, start, end):
+        t = pd.date_range(start, end + pd.Timedelta(hours=23), freq="h", tz="UTC")
+        df = pd.DataFrame({c: 0.0 for c in loader.METEO_VARS}, index=range(len(t)))
+        df["shortwave_radiation"] = (t.hour == 12).astype(float)  # moyenne 11h-12h UTC
+        df["temperature_2m"] = (t.hour == 12).astype(float)       # instantané à 12h UTC
+        return df.assign(time=t)
+
+    monkeypatch.setattr(loader, "METEO_CACHE_DIR", tmp_path)
+    monkeypatch.setattr(loader, "_fetch_meteo", fake)
+    d = loader.load_meteo_dep("01", 0, 0, "2024-07-10", "2024-07-10").set_index("time")
+    assert len(d) == 24
+    assert d["shortwave_radiation"].idxmax() == pd.Timestamp("2024-07-10 13:00")
+    assert d["temperature_2m"].idxmax() == pd.Timestamp("2024-07-10 14:00")
+
+
+def test_missing_key_is_explicit(monkeypatch):
+    monkeypatch.delenv("ENTSOE_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="ENTSO-E"):
+        loader._entsoe_client()

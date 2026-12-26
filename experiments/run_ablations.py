@@ -49,7 +49,7 @@ from src.models.pricing_from_meteo import model_learn
 # Paramètres
 # ----------------------------------------------------------------------
 START = "2023-01-01"
-END = "2026-05-01"
+END = "2026-12-25"
 FREQ = "1h"
 N_SPLITS = 5
 MODEL_TYPES = ["LightGBM", "Simple"]
@@ -61,6 +61,10 @@ OUT_DIR = ROOT / "experiments" / "results"
 CONFIGS = [
     dict(name="reconstruction", neighbours=True,  gas=True,  capacity=True),
     dict(name="forecast_full",  neighbours=False, gas=True,  capacity=True),
+    # Sans les prévisions éolien/solaire ENTSO-E, dont la publication avant midi n'est
+    # pas garantie (jusqu'à 18 h) : version la plus stricte du modèle principal.
+    dict(name="forecast_strict", neighbours=False, gas=True,  capacity=True,
+         res_forecast=False),
     dict(name="forecast_nocap", neighbours=False, gas=True,  capacity=False),
     dict(name="forecast_base",  neighbours=False, gas=False, capacity=False),
     # Variantes du modèle principal : météo agrégée nationalement (5 colonnes au
@@ -89,19 +93,6 @@ CONFIGS = [
 ]
 
 
-_ORIG_BUILD_MODEL = pm._build_model
-
-
-def _with_objective(objective: str | None):
-    # Remplace l'objectif LightGBM (L2 par défaut) ; sans effet sur les autres modèles.
-    def _bm(model_type):
-        model = _ORIG_BUILD_MODEL(model_type)
-        if objective and model_type == "LightGBM":
-            model.set_params(objective=objective)
-        return model
-    return _bm
-
-
 def _apply_config(data: pd.DataFrame, cfg: dict) -> pd.DataFrame:
     drop = []
     if not cfg["gas"]:
@@ -112,6 +103,8 @@ def _apply_config(data: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         drop += ["nuclear_gen_d2", "nuclear_gen_d2_trend"]
     if not cfg.get("nuclear_planned"):
         drop.append("nuclear_planned_unavail")
+    if not cfg.get("res_forecast", True):
+        drop += ["wind_forecast", "solar_forecast"]
     return data.drop(columns=drop, errors="ignore")
 
 
@@ -172,7 +165,7 @@ def _write_importance(booster, feature_cols, tag: str) -> None:
 
 
 def run():
-    RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    pm.MODEL_DIR = RUNS_DIR
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out_csv = OUT_DIR / f"ablation_{stamp}.csv"
@@ -197,14 +190,13 @@ def run():
         print("#" * 72 + f"\n[ablation] ({i}/{len(jobs)}) {tag}\n" + "#" * 72)
         t0 = time.time()
         try:
-            pm.MODEL_DIR = RUNS_DIR / tag
-            pm._build_model = _with_objective(cfg.get("objective"))
-            pm.USE_NUCLEAR_DERIVED = cfg.get("nuclear_derived", False)
-            pm.USE_NEG_FEATURES = cfg.get("neg_features", False)
             bundle = model_learn(
                 _apply_config(data, cfg), model_type, n_splits=N_SPLITS,
                 meteo_mode=cfg.get("meteo_mode", METEO_MODE),
                 use_neighbour_prices=cfg["neighbours"],
+                neg_features=cfg.get("neg_features", False),
+                nuclear_derived=cfg.get("nuclear_derived", False),
+                objective=cfg.get("objective"),
             )
             scores = bundle.get("scores") or {}
             test, spike = scores.get("test", {}), scores.get("spike", {})
@@ -232,11 +224,6 @@ def run():
             traceback.print_exc()
             row = dict(model=model_type, config=cfg["name"], error=repr(exc),
                        secs=round(time.time() - t0, 1))
-        finally:
-            pm.MODEL_DIR = Path("results/models")
-            pm._build_model = _ORIG_BUILD_MODEL
-            pm.USE_NUCLEAR_DERIVED = True
-            pm.USE_NEG_FEATURES = True
 
         rows.append(row)
         # Réécriture incrémentale : rien n'est perdu si interruption.

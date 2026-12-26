@@ -1,10 +1,12 @@
 # EnergeticPricing: forecasting French day-ahead power prices
 
-Machine-learning model that forecasts the 24 hourly prices of the French day-ahead auction (EPEX Spot FR) for day D+1, using **only information available before gate closure (D-1, 12:00 CET)**.
+Machine-learning model that forecasts the 24 hourly prices of the French day-ahead auction (EPEX Spot FR) for day D+1, using information available before gate closure (D-1, 12:00 CET); see the caveat on ENTSO-E wind/solar forecasts under *Limitations*.
 
 📄 **[Project report (PDF, 3 pages)](reports/EnergeticPricing_report.pdf)**: data, methodology, results, limitations.
 
 ## Results
+
+> ⚠️ **The figures below and the PDF predate the December 2026 pipeline fixes** (installed capacity leaking between départements, weather shifted by one hour during daylight-saving time, most recent 10% of data never used for training). They will be replaced once the backtest has been re-run on the corrected data.
 
 Rolling-origin backtest, Jan 2023 – May 2026, 5 expanding folds, hourly MAE in EUR/MWh:
 
@@ -40,22 +42,25 @@ Key takeaways:
 
 - **No look-ahead.** Every feature is aligned with what is known at D-1 noon: price lags D-1/D-7, gas settlement D-2, day-ahead forecasts only.
 - **Features from market structure.** Residual load (load − wind − solar) and its ramps, renewable potential = Σ capacity × radiation or wind speed³, département-level weather (480 columns), calendar and holidays.
-- **Validation.** `TimeSeriesSplit` with 5 expanding folds. LightGBM early-stops on the tail of the *training* window. Naive benchmarks are scored on the same folds.
-- **Models.** Ridge (linear baseline) and LightGBM, plus an auxiliary spike classifier. A Temporal Fusion Transformer (quantile loss) is also implemented in [src/models/tft.py](src/models/tft.py).
+- **Validation.** `TimeSeriesSplit` with 5 expanding folds. LightGBM picks its number of trees by early stopping on the tail of the *training* window, then is refitted on the whole window. Naive benchmarks are scored on the same folds.
+- **Models.** Ridge (linear baseline) and LightGBM, plus an auxiliary spike classifier.
 
 ## Project structure
 
 ```
 src/
-  data/loader.py              data collection (ENTSO-E, Open-Meteo, TTF, registry) + parquet cache
+  data/loader.py              data collection (ENTSO-E, Open-Meteo, TTF, registry)
+  data/cache.py               incremental parquet cache (provisional days are re-fetched)
+  data/download.py            downloads every source in one command
   models/pricing_from_meteo.py feature engineering, training, rolling CV, prediction
-  models/tft.py               Temporal Fusion Transformer (optional, PyTorch)
   market/market.py            EnergyMarket: high-level API (load → learn → predict a day)
 experiments/
   run_ablations.py            full ablation: feature blocks × models + naive benchmarks
   results/                    metrics per fold, last-fold predictions, feature importances
 reports/
   build_report.py             builds the PDF report from experiments/results
+  variables.md                every model input, explained (in French)
+tests/                        regression tests (pytest)
 main.ipynb                    interactive walkthrough
 data/Geographie/              départements geometry, population, prefecture coordinates
 ```
@@ -63,11 +68,13 @@ data/Geographie/              départements geometry, population, prefecture coo
 ## Reproduce
 
 ```bash
+python -m venv .venv
+.venv\Scripts\activate          # Linux / macOS: source .venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env            # add your ENTSO-E API key (free, on request)
-# optional, for capacity features: download the ODRE registry CSV to
-# data/ernergy_production/registre-national-installation-production-stockage-electricite-agrege.csv
-python experiments/run_ablations.py   # ~1 h the first time (API downloads are cached)
+python -m src.data.download --nuclear  # resumable; Open-Meteo free quotas make it slow
+python -m pytest tests
+python experiments/run_ablations.py   # ~1 h the first time (downloads are cached)
 python reports/build_report.py
 ```
 
@@ -75,17 +82,18 @@ Forecast a given day from the notebook:
 
 ```python
 from src.market.market import EnergyMarket
-market = EnergyMarket(start="2023-01-01", end="2026-05-01", freq="1h")
+market = EnergyMarket(start="2023-01-01", end="2026-12-25", freq="1h")
 market.initialize()
 market.learn("LightGBM")
-market.predict_from_meteo("2026-04-28")   # up to D+3, compared with the actual price when published
+market.predict_from_meteo("2026-12-27")   # up to D+3; past dates return the out-of-sample backtest prediction
 ```
 
 ## Limitations and next steps
 
+- ENTSO-E wind and solar forecasts may legally be published as late as 18:00 on D-1 (Regulation 543/2013, art. 14) and are then revised, so their availability at noon is not guaranteed. The `forecast_strict` ablation measures the model without them.
 - Historical weather is reanalysis (ERA5), not the D-1 forecast. Next step: train on archived forecast runs.
 - The ENTSO-E API serves only the *last* revision of each REMIT unavailability message, and the archive was republished in Oct. 2025. An as-of-D-1 view of nuclear outages, including forced outages, needs a source with the full revision history. Hydro reservoir levels, interconnection capacities and CO2 price are not included yet.
-- The model only produces point forecasts. Next steps: quantile models (quantile LightGBM / TFT) scored with pinball loss, then a P&L backtest (battery arbitrage, DA vs intraday).
+- The model only produces point forecasts. Next steps: quantile models (quantile LightGBM) scored with pinball loss, then a P&L backtest (battery arbitrage, DA vs intraday).
 
 ---
 Léo Marie

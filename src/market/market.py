@@ -33,7 +33,7 @@ class EnergyMarket:
         # les heures plus anciennes sont upsamplées via ffill (le prix horaire s'applique
         # à chaque slot 15 min). La météo est fetchée en horaire et interpolée à 15 min.
         #
-        # meteo_mode : "department" (défaut) garde la météo par département (95x5 colonnes,
+        # meteo_mode : "department" (défaut) garde la météo par département (96x5 colonnes,
         # le modèle voit la structure spatiale) ; "national" l'agrège en une moyenne
         # pondérée population (baseline plus compacte).
         #
@@ -70,61 +70,63 @@ class EnergyMarket:
             start, end, freq=self.freq, nuclear=self.nuclear, neighbours=self.neighbours,
         )
 
-    def learn(self, model_type, use_neighbour_prices: bool = False):
+    def learn(self, model_type, use_neighbour_prices: bool = False, neg_features: bool = False):
         if use_neighbour_prices and not self.neighbours:
             raise ValueError("use_neighbour_prices=True requiert EnergyMarket(neighbours=True).")
         print(f"[EnergyMarket.learn] Apprentissage modèle {model_type} (météo {self.meteo_mode})")
         self.model_type = model_type
         self.model = model_learn(
             self.data, model_type, meteo_mode=self.meteo_mode,
-            use_neighbour_prices=use_neighbour_prices,
+            use_neighbour_prices=use_neighbour_prices, neg_features=neg_features,
         )
         print("[EnergyMarket.learn] Modèle prêt")
-        # Récap visuel : dernier jour (pas natif), dernier mois (moy. journalière),
-        # dernière année (moy. journalière). Chaque titre porte le nom du modèle.
+        # Récap visuel : dernier jour, dernier mois, dernière année, sur les
+        # prédictions hors échantillon de la validation croisée.
         self._plot_training_summary()
 
+    def _last_priced_day(self) -> pd.Timestamp:
+        # Dernier jour dont tous les prix sont connus.
+        last = self.data.loc[self.data["price"].notna(), "time"].max()
+        step = pd.Timedelta(minutes=15 if self.freq == "15min" else 60)
+        return (last + step).normalize() - pd.Timedelta(days=1)
+
     def _ensure_data_covers(self, date_ts: pd.Timestamp) -> None:
-        # Étend self.data jusqu'à date_ts inclus si nécessaire (en re-chargeant la
-        # tranche manquante via load_data, qui sait gérer la météo forecast + ENTSO-E).
-        data_max = pd.to_datetime(self.data["time"]).max().normalize()
-        if date_ts <= data_max:
+        # Étend self.data jusqu'à date_ts et rafraîchit les jours dont le prix manquait
+        # encore au dernier chargement.
+        last_priced = self._last_priced_day()
+        if date_ts <= last_priced:
             return
-        extra_start = (data_max + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-        extra_end = date_ts.strftime("%Y-%m-%d")
-        print(
-            f"[EnergyMarket] Extension du dataset : {extra_start} -> {extra_end} "
-            f"(au-delà du END configuré, fetch Open-Meteo + ENTSO-E)"
-        )
-        extra = self._load(extra_start, extra_end)
-        if extra.empty:
-            print("[EnergyMarket] Aucune nouvelle donnée récupérée pour l'extension.")
-            return
-        # Dédup sur (time, code) pour ne pas dupliquer si load_data renvoie un chevauchement.
-        subset = ["time", "code"] if "code" in self.data.columns else ["time"]
+        extra_start = f"{last_priced + pd.Timedelta(days=1):%Y-%m-%d}"
+        print(f"[EnergyMarket] Mise à jour des données : {extra_start} -> {date_ts.date()}")
+        extra = self._load(extra_start, f"{date_ts:%Y-%m-%d}")
         self.data = (
             pd.concat([self.data, extra], ignore_index=True)
-            .drop_duplicates(subset=subset, keep="last")
-            .sort_values(subset)
+            .drop_duplicates(subset=["time", "code"], keep="last")
+            .sort_values(["time", "code"])
             .reset_index(drop=True)
         )
-        print(
-            f"[EnergyMarket] Dataset étendu : {len(self.data)} lignes "
-            f"(max time = {pd.to_datetime(self.data['time']).max()})"
-        )
+
+    def _forecast_day(self, date_ts: pd.Timestamp):
+        # Prévision "live" d'un jour. Si le prix de la veille n'est pas encore connu
+        # (J+2, J+3), on prédit jour par jour en réinjectant la prévision comme lag.
+        ctx = self.data[(self.data["time"] >= date_ts - pd.Timedelta(days=15))
+                        & (self.data["time"] < date_ts + pd.Timedelta(days=1))].copy()
+        day = min(date_ts, self._last_priced_day() + pd.Timedelta(days=1))
+        while True:
+            upto = ctx[ctx["time"] < day + pd.Timedelta(days=1)]
+            pred = predict_price_from_data(self.model, upto)
+            pred = pred[pred.index.normalize() == day]
+            if day == date_ts:
+                proba = predict_spike_proba(self.model, upto)
+                return pred, proba[proba.index.normalize() == day]
+            print(f"[EnergyMarket] Prix du {day.date()} inconnu : remplacé par sa prévision")
+            ctx["price"] = ctx["price"].fillna(ctx["time"].map(pred))
+            day += pd.Timedelta(days=1)
 
     def _build_eval_df(self) -> pd.DataFrame:
-        # Construit une série temporelle indexée par time avec colonnes 'predicted' et 'real'.
-        pred = predict_price_from_data(self.model, self.data)
-        real = (
-            self.data.drop_duplicates(subset="time")
-            .loc[:, ["time", "price"]]
-            .set_index("time")["price"]
-        )
-        df = pd.concat([pred.rename("predicted"), real.rename("real")], axis=1)
-        df.index = pd.to_datetime(df.index)
-        df.index.name = "time"
-        return df.sort_index()
+        # 'predicted' (hors échantillon) et 'real', indexés par time.
+        oof = self.model["oof_pred"].set_index("time").sort_index()
+        return oof[["y_pred", "y_true"]].rename(columns={"y_pred": "predicted", "y_true": "real"})
 
     def _plot_training_summary(self):
         if self.model is None:
@@ -217,12 +219,11 @@ class EnergyMarket:
         fig.tight_layout()
         plt.show()
 
-    def score(self, recompute_on_data: bool = False):
-        # Affiche les scores du modèle. Par défaut, ceux stockés au moment du fit.
+    def score(self):
+        # Affiche les scores hors échantillon du modèle.
         if self.model is None:
             raise RuntimeError("Aucun modèle entraîné : appeler learn() d'abord.")
-        data = self.data if recompute_on_data else None
-        return model_score(self.model, data=data)
+        return model_score(self.model)
 
     def predict_from_meteo(self, date):
         # Prédit les 24h d'une journée. Compare au prix réel quand disponible,
@@ -262,15 +263,20 @@ class EnergyMarket:
                 "après extension. Vérifie la disponibilité Open-Meteo / ENTSO-E."
             )
 
-        # On prédit sur TOUT l'historique puis on slice la journée demandée : les
-        # features de lag (prix J-1, J-7) et de gradient ont besoin du contexte
-        # qui précède la journée — un slice préalable les casserait.
-        predicted_full = predict_price_from_data(self.model, self.data)
-        spike_full = predict_spike_proba(self.model, self.data)
-
-        day_mask = predicted_full.index.normalize() == date_ts
-        predicted = predicted_full.loc[day_mask]
-        spike = spike_full.loc[spike_full.index.normalize() == date_ts] if not spike_full.empty else spike_full
+        # Date vue à l'entraînement : on montre la prédiction hors échantillon du
+        # backtest, pas celle d'un modèle qui connaît déjà la réponse.
+        spike = None
+        if date_ts <= pd.to_datetime(self.model["end"]):
+            oof = self._build_eval_df()["predicted"]
+            predicted = oof[oof.index.normalize() == date_ts]
+            if predicted.empty:
+                raise ValueError(
+                    f"{date_ts.date()} n'est dans aucun pli de test : le modèle n'a pas de "
+                    f"prédiction hors échantillon avant le {oof.index.min().date()}."
+                )
+            print("[EnergyMarket] Date passée : prédiction hors échantillon du backtest")
+        else:
+            predicted, spike = self._forecast_day(date_ts)
 
         # Le prix réel ENTSO-E peut être manquant pour les heures les plus récentes :
         # on ne le construit que sur les heures où il existe vraiment (NaN exclus).

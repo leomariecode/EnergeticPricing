@@ -1,16 +1,26 @@
+"""Chargement des données : météo, ENTSO-E, gaz, capacités installées, nucléaire.
+
+Convention : toutes les colonnes 'time' sont en heure locale de Paris, sans fuseau,
+avec une ligne par heure locale (cf. cache.to_paris_naive).
+"""
 import os
-from pathlib import Path
+import shutil
 import time
+from pathlib import Path
+
 import pandas as pd
-import json
-from shapely.geometry import shape
 import requests
+from dotenv import load_dotenv
 from entsoe import EntsoePandasClient
+from entsoe.exceptions import NoMatchingDataError
+
+from src.data.cache import cached_series, to_paris_naive
 
 DATA_DIR = Path("data")
-METEO_CACHE_DIR = DATA_DIR /"cache"/"meteo"
-ENTSOE_CACHE_DIR = DATA_DIR / "cache" / "entsoe"
-GAS_CACHE_DIR = DATA_DIR / "cache" / "gas"
+CACHE_DIR = DATA_DIR / "cache" / "v2"
+METEO_CACHE_DIR = CACHE_DIR / "meteo"
+ENTSOE_CACHE_DIR = CACHE_DIR / "entsoe"
+GAS_CACHE_DIR = CACHE_DIR / "gas"
 
 # Registre national des installations de production (capacité solaire/éolien
 # par commune). On l'agrège au département pour pondérer la météo par la
@@ -21,425 +31,305 @@ REGISTRY_PATH = (
 )
 
 SUPPORTED_FREQS = ("1h", "15min")
+DEP_CODES = [str(i).zfill(2) for i in range(1, 96) if i != 20] + ["2A", "2B"]
+METEO_VARS = ["temperature_2m", "wind_speed_10m", "shortwave_radiation",
+              "cloud_cover", "precipitation"]
+PRECEDING_HOUR_VARS = ["shortwave_radiation", "precipitation"]
+
+ARCHIVE_LAG_DAYS = 6       # marge de sécurité sur le délai ~5j d'Open-Meteo archive
+ENTSOE_SETTLE_DAYS = 2     # au-delà, prix et prévisions ENTSO-E ne bougent plus
+METEO_TTL = pd.Timedelta(hours=3)  # durée de vie d'une prévision météo en cache
+
+# Clé API ENTSO-E (Transparency Platform) : lue dans l'environnement, ou dans un
+# fichier .env à la racine (non versionné, cf. .env.example).
+load_dotenv()
 
 
-def _scan_cache_files(cache_dir: Path, prefix: str):
-    # Liste tous les fichiers du dossier au format '{prefix}_YYYY-MM-DD_YYYY-MM-DD.parquet'
-    # et renvoie [(start_ts, end_ts, path), ...]. Les fichiers dont le nom ne parse pas
-    # comme deux dates ISO en fin sont ignorés silencieusement.
-    if not cache_dir.exists():
-        return []
-    found = []
-    for p in cache_dir.glob(f"{prefix}_*.parquet"):
-        parts = p.stem.split("_")
-        if len(parts) < 2:
-            continue
-        try:
-            e_ts = pd.to_datetime(parts[-1])
-            s_ts = pd.to_datetime(parts[-2])
-        except (ValueError, TypeError):
-            continue
-        found.append((s_ts, e_ts, p))
-    return found
+def _entsoe_client() -> EntsoePandasClient:
+    token = os.environ.get("ENTSOE_API_KEY")
+    if not token:
+        raise RuntimeError(
+            "Clé ENTSO-E absente : copier .env.example en .env et renseigner ENTSOE_API_KEY."
+        )
+    return EntsoePandasClient(api_key=token)
 
 
-def _find_covering_cache(cache_dir: Path, prefix: str, start: str, end: str) -> pd.DataFrame | None:
-    # Cherche un cache dont la plage [s,e] couvre [start, end].
-    # Si trouvé, renvoie un slice du DataFrame chargé ; sinon None.
-    s_d = pd.to_datetime(start).date()
-    e_d = pd.to_datetime(end).date()
-    candidates = _scan_cache_files(cache_dir, prefix)
-    # En cas de plusieurs caches couvrants, on prend le plus large (rare mais propre).
-    candidates = sorted(
-        [c for c in candidates if c[0].date() <= s_d and c[1].date() >= e_d],
-        key=lambda c: (c[0], -c[1].toordinal()),
-    )
-    if not candidates:
-        return None
-    s, e, p = candidates[0]
-    print(f"[cache] {prefix} : hit (couverture) -> {p.name} (slice {s_d}..{e_d})")
-    df = pd.read_parquet(p)
-    df = df.copy()
-    df["time"] = pd.to_datetime(df["time"])
-    s_ts = pd.Timestamp(s_d)
-    e_ts = pd.Timestamp(e_d) + pd.Timedelta(days=1) - pd.Timedelta(microseconds=1)
-    return df.loc[(df["time"] >= s_ts) & (df["time"] <= e_ts)].reset_index(drop=True)
+def _bounds(start: str, end: str):
+    return (pd.Timestamp(start, tz="Europe/Paris"),
+            pd.Timestamp(end, tz="Europe/Paris") + pd.DateOffset(days=1))
+
+
+def _time_index(start: str, end: str, freq: str) -> pd.DatetimeIndex:
+    return pd.date_range(start, pd.Timestamp(end) + pd.Timedelta(days=1),
+                         freq=freq, inclusive="left").as_unit("ns")
+
+
+def _clip_days(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
+    keep = ((df["time"] >= pd.Timestamp(start))
+            & (df["time"] < pd.Timestamp(end) + pd.Timedelta(days=1)))
+    return df.loc[keep].reset_index(drop=True)
 
 
 def load_data(
     start: str, end: str, freq: str = "1h",
     nuclear: bool = False, neighbours: bool = False,
 ) -> pd.DataFrame:
-    # nuclear / neighbours : blocs optionnels, désactivés par défaut car lents à
-    # télécharger et absents du modèle principal (cf. experiments/run_ablations.py).
-    # start / end au format ISO "YYYY-MM-DD" ; freq = "1h" ou "15min".
-    # Pour "15min" : prix et forecasts ENTSO-E gardés en 15-min natifs (post-oct 2025)
-    # ou upsamplés par ffill (avant). La météo (toujours fetchée en horaire) est
-    # interpolée linéairement à 15-min en sortie.
+    # Une ligne par (heure, département) ; les séries nationales sont répétées.
+    # start / end : "YYYY-MM-DD" inclus. freq : "1h" ou "15min" (météo interpolée).
+    # nuclear / neighbours : blocs optionnels, absents du modèle principal.
     if freq not in SUPPORTED_FREQS:
         raise ValueError(f"freq doit être dans {SUPPORTED_FREQS}, reçu '{freq}'")
-    print(f"[load_data] Démarrage : start={start}, end={end}, freq={freq}")
+    print(f"[load_data] {start} -> {end} (freq={freq})")
 
-    geo_path = DATA_DIR / "Geographie" / "departements.geojson"
-    pop_path = DATA_DIR / "Geographie" / "donnees_departements.csv"
-    pref_path = DATA_DIR / "Geographie" / "prefectures_france.csv"
-
-    print(f"[load_data] Lecture du geojson : {geo_path}")
-    DEP_CODE = [str(i).zfill(2) for i in range(1, 96) if i != 20] + ["2A", "2B"]
-    with open(geo_path, encoding="utf-8") as f:
-        features = json.load(f)["features"]
-    departements = pd.DataFrame([
-        {"code": ft["properties"]["code"], "geometry": shape(ft["geometry"])}
-        for ft in features if ft["properties"]["code"] in DEP_CODE
-    ])
-    # Fichier INSEE : DEP = code département ("01".."95", "2A"/"2B"),
-    # PMUN = population municipale (référence légale), PTOT = population totale.
-    pop_dep = pd.read_csv(pop_path, sep=";", dtype={"DEP": str})
-    pop_dep = pop_dep.rename(columns={"DEP": "code", "PMUN": "population"})[
-        ["code", "population"]
+    national = [
+        load_entsoe_data(start, end, freq),
+        load_entsoe_forecasts(start, end, freq),
+        load_gas_price(start, end, freq),
     ]
-    departements = departements.merge(pop_dep, on="code")
-    print(f"[load_data] {len(departements)} départements à traiter")
-
-    # Coordonnées de la préfecture par département : on interroge Open-Meteo sur le
-    # chef-lieu (là où se concentre la consommation) plutôt que sur le point
-    # représentatif du polygone. Fallback sur representative_point si absent.
-    pref_coords = {}
-    if pref_path.exists():
-        prefectures = pd.read_csv(pref_path, dtype={"code_dept": str})
-        pref_coords = (
-            prefectures.set_index("code_dept")[["latitude", "longitude"]]
-            .to_dict("index")
-        )
-        print(f"[load_data] Préfectures chargées : {len(pref_coords)} coordonnées")
-    else:
-        print(f"[load_data] {pref_path} absent -> point représentatif du polygone")
-
-    df_meteo_list = []
-    for i, code in enumerate(DEP_CODE, start=1):
-        departement = departements[departements["code"] == code]
-        if departement.empty:
-            print(f"[load_data] ({i}/{len(DEP_CODE)}) dep {code} introuvable dans le geojson, skip")
-            continue
-        print(f"[load_data] ({i}/{len(DEP_CODE)}) météo dep {code}...")
-        # Open-Meteo ne sert que de l'horaire (archive ERA5 + forecast). L'upsample
-        # éventuel à 15-min se fait plus bas en une passe après le merge.
-        coords = pref_coords.get(code)
-        lat = coords["latitude"] if coords else None
-        lon = coords["longitude"] if coords else None
-        geometry = departement["geometry"].iloc[0]
-        df_dep = load_meteo_france(start, end, geometry, code=code, lat=lat, lon=lon)
-        df_dep["code"] = code
-        # Population du département : sert de poids pour l'agrégation nationale de la météo
-        # (un département à 2M habitants pèse beaucoup plus dans la conso nationale qu'un à 80k).
-        df_dep["population"] = float(departement["population"].iloc[0])
-        df_meteo_list.append(df_dep)
-
-    print(f"[load_data] Concat de {len(df_meteo_list)} dataframes météo")
-    df_meteo = pd.concat(df_meteo_list, ignore_index=True)
-
-    print("[load_data] Attribution de la capacité installée renouvelable par département")
-    df_meteo = _attach_installed_capacity(df_meteo)
-
-    if freq == "15min":
-        # Open-Meteo ne sert que de l'horaire. On upsample chaque dep à 15-min
-        # via interpolation linéaire pour pouvoir joindre proprement aux prix/forecasts 15-min.
-        # La météo varie lentement (temp/vent/rayonnement) donc l'approximation est saine ;
-        # la précipitation est interpolée linéairement aussi (approximation acceptable).
-        print("[load_data] Upsampling météo horaire -> 15 min par département")
-        df_meteo = _upsample_meteo_to_15min(df_meteo)
-
-    print("[load_data] Chargement des prix ENTSO-E")
-    df_price = load_entsoe_data(start, end, freq=freq)
-
-    print("[load_data] Chargement des prévisions ENTSO-E (load + wind/solar)")
-    df_fc = load_entsoe_forecasts(start, end, freq=freq)
-
     if neighbours:
-        print("[load_data] Chargement des prix des pays voisins")
-        df_nb = load_entsoe_neighbour_prices(start, end, freq=freq)
-    else:
-        df_nb = pd.DataFrame({"time": pd.Series(dtype="datetime64[ns]")})
-
-    print("[load_data] Chargement du prix du gaz (TTF)")
-    df_gas = load_gas_price(start, end, freq=freq)
-
-    # Nucléaire : optionnel (téléchargement REMIT lent, et sans gain mesuré sur
-    # 2024-2026, cf. experiments/run_ablations.py).
+        national.append(load_entsoe_neighbour_prices(start, end, freq))
     if nuclear:
-        print("[load_data] Chargement des features nucléaires (production J-2, arrêts planifiés)")
-        df_nuc = load_nuclear_features(start, end, freq=freq)
-    else:
-        df_nuc = pd.DataFrame({"time": pd.Series(dtype="datetime64[ns]")})
+        national.append(load_nuclear_features(start, end, freq))
 
-    # Left-merge depuis la météo : on garde toutes les heures pour lesquelles on a la météo,
-    # le prix peut être NaN (typiquement les heures les plus récentes que l'ENTSO-E
-    # n'a pas encore publiées). On veut pouvoir prédire ces heures-là.
-    print(
-        f"[load_data] Merge météo ({len(df_meteo)}) <-> prix ({len(df_price)}) "
-        f"<-> forecasts ({len(df_fc)}) <-> voisins ({len(df_nb)}) <-> gaz ({len(df_gas)})"
-    )
-    df = (
-        df_meteo
-        .merge(df_price, on="time", how="left")
-        .merge(df_fc, on="time", how="left")
-        .merge(df_nb, on="time", how="left")
-        .merge(df_gas, on="time", how="left")
-        .merge(df_nuc, on="time", how="left")
-    )
+    df = _attach_installed_capacity(load_meteo_all(start, end))
+    if freq == "15min":
+        df = _upsample_meteo_to_15min(df)
 
-    n_price = df["price"].notna().sum()
-    n_load = df["load_forecast"].notna().sum() if "load_forecast" in df.columns else 0
-    print(
-        f"[load_data] Terminé : {len(df)} lignes (freq={freq}, "
-        f"prix réel : {n_price} ; load_forecast : {n_load})"
-    )
+    # Left-merge depuis la météo : le prix peut manquer (heures à prédire).
+    for nat in national:
+        df = df.merge(nat, on="time", how="left", validate="many_to_one")
+    n_price = df.loc[df["price"].notna(), "time"].nunique()
+    print(f"[load_data] Terminé : {df['time'].nunique()} pas de temps, {n_price} avec prix réel")
     return df
 
 
-def _upsample_meteo_to_15min(df: pd.DataFrame) -> pd.DataFrame:
-    # Le merge produit du horaire (météo hourly + ENTSO-E déjà au pas voulu).
-    # Pour le pas 15-min on densifie par groupby(code) en interpolant linéairement
-    # les colonnes météo (continues) et en ffill les colonnes nationales (prix +
-    # forecasts ENTSO-E, qui sont des step-fonctions horaires côté source).
-    print(f"[load_data] Upsample météo → 15-min (interpolation linéaire)")
-    meteo_cols = ["temperature_2m", "wind_speed_10m", "shortwave_radiation",
-                  "cloud_cover", "precipitation"]
-    # Colonnes nationales (step-fonctions horaires) : prix, forecasts, prix voisins.
-    national_base = ["price", "load_forecast", "wind_forecast", "solar_forecast"]
-    national_cols = [
-        c for c in df.columns
-        if c in national_base or c.startswith("price_")
-    ]
-    static_cols = [c for c in ("population",) if c in df.columns]
-    # Capacité installée : palier mensuel par département -> ffill dans le groupe.
-    capacity_cols = [c for c in ("solar_capacity", "wind_capacity") if c in df.columns]
-
-    df = df.copy()
-    df["time"] = pd.to_datetime(df["time"])
+# ----------------------------------------------------------------------
+# Météo (Open-Meteo)
+# ----------------------------------------------------------------------
+def load_meteo_all(start: str, end: str) -> pd.DataFrame:
+    # Météo horaire à la préfecture de chaque département, avec sa population
+    # (poids de la moyenne nationale).
+    geo = DATA_DIR / "Geographie"
+    pop = pd.read_csv(geo / "donnees_departements.csv", sep=";", dtype={"DEP": str})
+    pop = pop.set_index("DEP")["PMUN"].astype(float)
+    pref = pd.read_csv(geo / "prefectures_france.csv", dtype={"code_dept": str}).set_index("code_dept")
 
     parts = []
-    for code, g in df.groupby("code", sort=False):
-        g = g.set_index("time").sort_index()
-        new_idx = pd.date_range(g.index.min(), g.index.max(), freq="15min")
-        g15 = g.reindex(new_idx)
-        for c in meteo_cols:
-            if c in g15.columns:
-                g15[c] = g15[c].astype(float).interpolate("linear", limit_direction="both")
-        for c in national_cols:
-            if c in g15.columns:
-                g15[c] = g15[c].ffill(limit=3)
-        for c in static_cols:
-            if c in g15.columns:
-                g15[c] = g15[c].ffill().bfill()
-        for c in capacity_cols:
-            if c in g15.columns:
-                g15[c] = g15[c].ffill().bfill()
-        g15["code"] = code
-        g15.index.name = "time"
-        parts.append(g15.reset_index())
+    for i, code in enumerate(DEP_CODES, start=1):
+        d = load_meteo_dep(code, pref.at[code, "latitude"], pref.at[code, "longitude"], start, end)
+        parts.append(d.assign(code=code, population=pop[code]))
+        if i % 16 == 0:
+            print(f"[meteo] {i}/{len(DEP_CODES)} départements")
     return pd.concat(parts, ignore_index=True)
 
 
+def load_meteo_dep(code: str, lat: float, lon: float, start: str, end: str) -> pd.DataFrame:
+    def fetch(s: str, e: str) -> pd.DataFrame:
+        # Archive ERA5 jusqu'à J-6, API forecast ensuite. On demande de l'UTC : avec
+        # timezone=Europe/Paris, Open-Meteo applique un décalage FIXE à toute la
+        # période (faux d'une heure la moitié de l'année). Un jour de marge de chaque
+        # côté, pour la conversion en heure de Paris et le décalage ci-dessous.
+        lo, hi = pd.Timestamp(s) - pd.Timedelta(days=1), pd.Timestamp(e) + pd.Timedelta(days=1)
+        cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=ARCHIVE_LAG_DAYS)
+        chunks = []
+        if lo <= cutoff:
+            chunks.append(_fetch_meteo("https://archive-api.open-meteo.com/v1/archive",
+                                       lat, lon, lo, min(hi, cutoff)))
+        if hi > cutoff:
+            chunks.append(_fetch_meteo("https://api.open-meteo.com/v1/forecast", lat, lon,
+                                       max(lo, cutoff + pd.Timedelta(days=1)), hi))
+        df = pd.concat(chunks).set_index("time").sort_index().asfreq("h")
+        # Rayonnement et pluie sont datés de la FIN de l'heure (moyenne / cumul de l'heure
+        # précédente), les prix du DÉBUT : on recale d'une heure.
+        df[PRECEDING_HOUR_VARS] = df[PRECEDING_HOUR_VARS].shift(-1)
+        df = df.reset_index().dropna(how="all", subset=METEO_VARS)
+        print(f"[meteo] dep {code} : {s} -> {e} téléchargé")
+        return _clip_days(to_paris_naive(df), s, e)
+
+    return cached_series(METEO_CACHE_DIR, f"dep_{code}", start, end, fetch,
+                         settle_days=ARCHIVE_LAG_DAYS + 1, ttl=METEO_TTL)
+
+
+def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
+                 max_retries: int = 20) -> pd.DataFrame:
+    params = {
+        "latitude": lat, "longitude": lon,
+        "start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}",
+        "hourly": ",".join(METEO_VARS), "timezone": "GMT",
+    }
+    for attempt in range(1, max_retries + 1):
+        try:
+            r = requests.get(url, params=params, timeout=120)
+        except requests.RequestException as exc:
+            wait, why = min(15 * attempt, 120), type(exc).__name__
+        else:
+            if r.status_code == 200:
+                df = pd.DataFrame(r.json()["hourly"])
+                df["time"] = pd.to_datetime(df["time"], utc=True)
+                return df
+            if r.status_code != 429 and r.status_code < 500:
+                raise RuntimeError(f"[meteo] HTTP {r.status_code} : {r.text}")
+            # Quotas gratuits par minute / heure / jour : le message dit lequel.
+            wait, why = (65 if "inutely" in r.text else 300), f"HTTP {r.status_code} {r.text[:120]}"
+        print(f"[meteo] {why} — essai {attempt}/{max_retries}, attente {wait}s", flush=True)
+        time.sleep(wait)
+    raise RuntimeError(f"[meteo] échec après {max_retries} essais. Relancer : le cache reprend.")
+
+
+def _upsample_meteo_to_15min(df: pd.DataFrame) -> pd.DataFrame:
+    # Météo interpolée linéairement ; population et capacités constantes dans l'heure.
+    parts = []
+    for code, g in df.groupby("code", sort=False):
+        g = g.set_index("time").sort_index()
+        idx = pd.date_range(g.index.min(), g.index.max() + pd.Timedelta(minutes=45), freq="15min")
+        g = g.reindex(idx)
+        g[METEO_VARS] = g[METEO_VARS].astype(float).interpolate("linear", limit=4)
+        static = [c for c in ("population", "solar_capacity", "wind_capacity") if c in g]
+        g[static] = g[static].ffill()
+        g["code"] = code
+        parts.append(g.rename_axis("time").reset_index())
+    return pd.concat(parts, ignore_index=True)
+
+
+# ----------------------------------------------------------------------
+# ENTSO-E : prix et prévisions
+# ----------------------------------------------------------------------
+def _entsoe_frame(s: pd.Series | pd.DataFrame, freq: str, start: str, end: str) -> pd.DataFrame:
+    # Série ENTSO-E (index avec fuseau) -> DataFrame 'time, ...' au pas freq.
+    # Source horaire et freq="15min" : la valeur horaire vaut pour les 4 quarts d'heure.
+    df = s.to_frame() if isinstance(s, pd.Series) else s
+    df = df.resample(freq).mean()
+    if freq == "15min":
+        df = df.ffill(limit=3)
+    return _clip_days(to_paris_naive(df.rename_axis("time").reset_index()), start, end)
+
+
+def _query_day_ahead(zone: str, col: str, freq: str, start: str, end: str) -> pd.DataFrame:
+    print(f"[entsoe] prix day-ahead {zone} : {start} -> {end}")
+    lo, hi = _bounds(start, end)
+    try:
+        s = _entsoe_client().query_day_ahead_prices(zone, start=lo, end=hi)
+    except NoMatchingDataError:
+        print(f"[entsoe] {zone} : aucune donnée publiée sur cette plage")
+        return pd.DataFrame()
+    return _entsoe_frame(s.rename(col), freq, start, end).dropna()
 
 
 def load_entsoe_data(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
-    # ENTSO-E renvoie du 15-min en FR depuis oct. 2025 (et de l'horaire avant).
-    # freq="1h"     -> on agrège à l'heure (mean) quelle que soit la source.
-    # freq="15min"  -> on resample en 15-min puis ffill (le prix horaire d'avant
-    #                  MTU s'applique aux 4 slots de l'heure).
-    # Cache : si un fichier 'prices_{freq}_S_E.parquet' couvre déjà [start, end],
-    # on en sert un slice (sans repasser par l'API).
-    ENTSOE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    covering = _find_covering_cache(ENTSOE_CACHE_DIR, f"prices_{freq}", start, end)
-    if covering is not None:
-        print(f"[load_entsoe_data] cache hit, {len(covering)} points {freq}")
-        return covering
-
-    print(f"[load_entsoe_data] Requête ENTSO-E FR : {start} -> {end} (freq={freq})")
-
-    client = EntsoePandasClient(api_key=ENTSOE_TOKEN)
-    start_ts = pd.Timestamp(start, tz="Europe/Paris")
-    end_ts = pd.Timestamp(end, tz="Europe/Paris") + pd.Timedelta(days=1)
-
-    try:
-        prices = client.query_day_ahead_prices("FR", start=start_ts, end=end_ts)
-    except Exception as exc:
-        print(f"[load_entsoe_data] ENTSO-E a refusé la requête ({exc}); retour vide.")
-        return pd.DataFrame(columns=["time", "price"])
-
-    print(f"[load_entsoe_data] {len(prices)} points reçus")
-    prices = _resample_to_freq(prices, freq).reset_index()
-    prices.columns = ["time", "price"]
-    prices["time"] = pd.to_datetime(prices["time"]).dt.tz_localize(None)
-    prices = prices.dropna(subset=["price"]).reset_index(drop=True)
-
-    if not prices.empty:
-        cache_path = ENTSOE_CACHE_DIR / f"prices_{freq}_{start}_{end}.parquet"
-        prices.to_parquet(cache_path, index=False)
-        print(
-            f"[load_entsoe_data] Prix disponibles : {prices['time'].min()} -> {prices['time'].max()}"
-            f" ({len(prices)} points {freq}) — cache écrit : {cache_path.name}"
-        )
-    return prices
+    # Prix day-ahead FR ('time, price'). 15 min natif depuis oct. 2025, horaire avant.
+    df = cached_series(
+        ENTSOE_CACHE_DIR, f"prices_{freq}", start, end,
+        lambda s, e: _query_day_ahead("FR", "price", freq, s, e), ENTSOE_SETTLE_DAYS,
+    )
+    return df if "price" in df else df.assign(price=pd.Series(dtype=float))
 
 
-def _resample_to_freq(s, freq: str):
-    # Helper de resampling pour les séries ENTSO-E (Series ou DataFrame tz-aware).
-    # - freq="1h"     : downsample (ou pas-à-pas) via .resample("1h").mean()
-    # - freq="15min"  : pour upsampler du 1h vers 15-min, on prend .mean() (qui laisse NaN
-    #                   aux nouveaux slots) puis ffill avec limite 3 pour répliquer
-    #                   le prix horaire sur les 4 quart d'heure correspondants.
-    if freq == "1h":
-        return s.resample("1h").mean()
-    return s.resample("15min").mean().ffill(limit=3)
-
-
-ARCHIVE_LAG_DAYS = 6  # marge de sécurité sur le délai ~5j d'Open-Meteo archive
-
-# Clé API ENTSO-E (Transparency Platform) : lue dans l'environnement, ou dans un
-# fichier .env à la racine (non versionné, cf. .env.example).
-try:
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-ENTSOE_TOKEN = os.environ.get("ENTSOE_API_KEY")
-
-# Zones de marché frontalières de la France (libellés ENTSO-E -> suffixe de colonne).
-# Toutes sont couplées au day-ahead français : leur prix porte l'info de tension
-# du marché chez le voisin (interconnexions, imports/exports).
-NEIGHBOUR_ZONES = {
-    "DE_LU": "DE",   # Allemagne-Luxembourg
-    "BE": "BE",      # Belgique
-    "ES": "ES",      # Espagne
-    "IT_NORD": "IT",  # Italie Nord (zone frontalière FR)
-    "CH": "CH",      # Suisse
-    "GB": "GB",      # Grande-Bretagne (IFA / ElecLink)
-}
+# Zones frontalières couplées au day-ahead français (libellé ENTSO-E -> suffixe).
+# GB absente : plus de prix day-ahead publié sur ENTSO-E depuis le Brexit.
+NEIGHBOUR_ZONES = {"DE_LU": "DE", "BE": "BE", "ES": "ES", "IT_NORD": "IT", "CH": "CH"}
 
 
 def load_entsoe_neighbour_prices(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
-    # Prix day-ahead des pays voisins de la France. Renvoie un DataFrame
-    # 'time, price_DE, price_BE, price_ES, price_IT, price_CH, price_GB'.
-    # Cache : fichier 'neighbours_{freq}_S_E.parquet' réutilisé si couvre la plage.
-    ENTSOE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    covering = _find_covering_cache(ENTSOE_CACHE_DIR, f"neighbours_{freq}", start, end)
-    if covering is not None:
-        print(f"[load_entsoe_neighbours] cache hit, {len(covering)} points {freq}")
-        return covering
-
-    print(f"[load_entsoe_neighbours] {start} -> {end} (freq={freq})")
-    client = EntsoePandasClient(api_key=ENTSOE_TOKEN)
-    start_ts = pd.Timestamp(start, tz="Europe/Paris")
-    end_ts = pd.Timestamp(end, tz="Europe/Paris") + pd.Timedelta(days=1)
-
-    out = pd.DataFrame(columns=["time"])
+    out = pd.DataFrame({"time": _time_index(start, end, freq)})
     for zone, suffix in NEIGHBOUR_ZONES.items():
         col = f"price_{suffix}"
-        try:
-            p = client.query_day_ahead_prices(zone, start=start_ts, end=end_ts)
-            p = _resample_to_freq(p, freq)
-            p.index = p.index.tz_localize(None)
-            dfp = pd.DataFrame({"time": p.index, col: p.values})
-            out = out.merge(dfp, on="time", how="outer") if not out.empty else dfp
-            print(f"[load_entsoe_neighbours] {zone} -> {col} : {len(dfp)} points")
-        except Exception as exc:
-            print(f"[load_entsoe_neighbours] {zone} indisponible ({exc})")
-
-    if out.empty or "time" not in out.columns:
-        cols = ["time"] + [f"price_{s}" for s in NEIGHBOUR_ZONES.values()]
-        return pd.DataFrame(columns=cols)
-
-    out = out.sort_values("time").reset_index(drop=True)
-    cache_path = ENTSOE_CACHE_DIR / f"neighbours_{freq}_{start}_{end}.parquet"
-    out.to_parquet(cache_path, index=False)
-    print(f"[load_entsoe_neighbours] cache écrit : {cache_path.name} ({len(out)} points)")
+        df = cached_series(
+            ENTSOE_CACHE_DIR, f"prices_{suffix}_{freq}", start, end,
+            lambda s, e: _query_day_ahead(zone, col, freq, s, e), ENTSOE_SETTLE_DAYS,
+        )
+        if col in df:
+            out = out.merge(df, on="time", how="left")
     return out
 
 
-# Ticker Yahoo Finance du future TTF (gaz naturel, référence européenne, en EUR/MWh).
-# Le gaz fixe le prix marginal de l'électricité dès qu'une centrale CCGT est en
-# marge -> c'est l'un des drivers les plus directs du prix day-ahead français.
-GAS_TICKER = "TTF=F"
+def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
+    # Prévisions J-1 FR : 'time, load_forecast, wind_forecast, solar_forecast' (MW).
+    # ATTENTION : la conso est publiée avant l'enchère, mais l'éolien/solaire peut
+    # l'être jusqu'à 18 h (règlement UE 543/2013, art. 14) puis être révisé. Leur
+    # disponibilité à midi n'est donc pas garantie.
+    def fetch_load(s, e):
+        print(f"[entsoe] prévision de consommation : {s} -> {e}")
+        lo, hi = _bounds(s, e)
+        try:
+            x = _entsoe_client().query_load_forecast("FR", start=lo, end=hi)
+        except NoMatchingDataError:
+            return pd.DataFrame()
+        x = x.iloc[:, 0] if isinstance(x, pd.DataFrame) else x
+        return _entsoe_frame(x.rename("load_forecast"), freq, s, e).dropna()
 
+    def fetch_ws(s, e):
+        print(f"[entsoe] prévision éolien + solaire : {s} -> {e}")
+        lo, hi = _bounds(s, e)
+        try:
+            x = _entsoe_client().query_wind_and_solar_forecast("FR", start=lo, end=hi)
+        except NoMatchingDataError:
+            return pd.DataFrame()
+        wind = x[[c for c in x.columns if "wind" in c.lower()]].sum(axis=1, min_count=1)
+        solar = x[[c for c in x.columns if "solar" in c.lower()]].sum(axis=1, min_count=1)
+        # Solaire absent alors que l'éolien est publié = nuit, donc 0. Sinon : manquant.
+        solar = solar.mask(solar.isna() & wind.notna(), 0.0)
+        both = pd.DataFrame({"wind_forecast": wind, "solar_forecast": solar})
+        return _entsoe_frame(both, freq, s, e).dropna(how="all", subset=list(both))
 
-# Décalage de publication du gaz : le day-ahead électricité de J se clôt à midi
-# en J-1, avant la clôture TTF de J-1. La dernière clôture connue est donc celle
-# de J-2 -> on décale de 2 jours pour ne pas injecter d'info future.
-GAS_PUBLICATION_LAG_DAYS = 2
-
-
-def load_gas_price(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
-    # Prix du gaz TTF au pas freq, décalé de GAS_PUBLICATION_LAG_DAYS (cf. ci-dessus).
-    fetch_start = (pd.Timestamp(start) - pd.Timedelta(days=GAS_PUBLICATION_LAG_DAYS)).strftime("%Y-%m-%d")
-    gas = _load_gas_price_raw(fetch_start, end, freq=freq)
-    if gas.empty:
-        return gas
-    gas = gas.copy()
-    gas["time"] = pd.to_datetime(gas["time"]) + pd.Timedelta(days=GAS_PUBLICATION_LAG_DAYS)
-    end_excl = pd.Timestamp(end) + pd.Timedelta(days=1)
-    mask = (gas["time"] >= pd.Timestamp(start)) & (gas["time"] < end_excl)
-    return gas.loc[mask].reset_index(drop=True)
-
-
-def _load_gas_price_raw(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
-    # Prix du gaz TTF récupéré via Yahoo Finance. Yahoo ne sert que du journalier
-    # (jours ouvrés) : on densifie au pas freq par ffill — la clôture d'un jour
-    # s'applique aux pas du lendemain et la clôture du vendredi couvre le week-end.
-    # Renvoie un DataFrame 'time, gas_price'.
-    # Cache : fichier 'gas_{freq}_S_E.parquet' réutilisé s'il couvre la plage.
-    GAS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    covering = _find_covering_cache(GAS_CACHE_DIR, f"gas_{freq}", start, end)
-    if covering is not None:
-        print(f"[load_gas_price] cache hit, {len(covering)} points {freq}")
-        return covering
-
-    print(f"[load_gas_price] Requête Yahoo Finance {GAS_TICKER} : {start} -> {end} (freq={freq})")
-    step = "15min" if freq == "15min" else "1h"
-    full_idx = pd.date_range(
-        start, pd.Timestamp(end) + pd.Timedelta(days=1), freq=step, inclusive="left"
-    )
-
-    try:
-        import yfinance as yf
-        # On élargit de 5 jours côté start pour disposer d'une clôture antérieure
-        # à ffill sur le premier jour (marché du gaz fermé week-end / jours fériés).
-        hist = yf.Ticker(GAS_TICKER).history(
-            start=(pd.Timestamp(start) - pd.Timedelta(days=5)).strftime("%Y-%m-%d"),
-            end=(pd.Timestamp(end) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"),
-        )
-    except Exception as exc:
-        print(f"[load_gas_price] Yahoo Finance indisponible ({exc}); retour vide.")
-        return pd.DataFrame(columns=["time", "gas_price"])
-
-    if hist.empty or "Close" not in hist.columns:
-        print("[load_gas_price] Aucune donnée gaz reçue; retour vide.")
-        return pd.DataFrame(columns=["time", "gas_price"])
-
-    # Clôture journalière, ramenée en dates tz-naïves (minuit) pour s'aligner sur
-    # le reste des données (heure locale Paris, tz-naïve).
-    daily = hist["Close"].copy()
-    daily.index = pd.to_datetime(daily.index).tz_localize(None).normalize()
-    daily = daily[~daily.index.duplicated(keep="last")].sort_index()
-
-    # Densification au pas freq : on ffill la clôture journalière sur tous les pas.
-    gas = daily.reindex(daily.index.union(full_idx)).ffill().reindex(full_idx)
-    out = pd.DataFrame({"time": full_idx, "gas_price": gas.values})
-    out = out.dropna(subset=["gas_price"]).reset_index(drop=True)
-
-    if not out.empty:
-        cache_path = GAS_CACHE_DIR / f"gas_{freq}_{start}_{end}.parquet"
-        out.to_parquet(cache_path, index=False)
-        print(
-            f"[load_gas_price] Gaz disponible : {out['time'].min()} -> {out['time'].max()}"
-            f" ({len(out)} points {freq}) — cache écrit : {cache_path.name}"
-        )
+    out = pd.DataFrame({"time": _time_index(start, end, freq)})
+    for key, fetch in (("load", fetch_load), ("wind_solar", fetch_ws)):
+        df = cached_series(ENTSOE_CACHE_DIR, f"{key}_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS)
+        out = out.merge(df, on="time", how="left")
+    for col in ("load_forecast", "wind_forecast", "solar_forecast"):
+        if col not in out:
+            out[col] = float("nan")
     return out
 
 
 # ----------------------------------------------------------------------
-# Nucléaire
+# Gaz TTF (Yahoo Finance)
+# ----------------------------------------------------------------------
+# Le gaz fixe le prix marginal dès qu'une centrale CCGT est en marge.
+GAS_TICKER = "TTF=F"
+# L'enchère du jour J a lieu à J-1 midi, avant la clôture TTF de J-1 : la dernière
+# clôture connue est celle de J-2.
+GAS_PUBLICATION_LAG_DAYS = 2
+
+
+def _yahoo_session():
+    # Sous Windows, le curl utilisé par yfinance ne sait pas lire ses certificats si
+    # leur chemin contient un accent (ex. C:\\Users\\Léo) : on lui en donne une copie
+    # par chemin relatif.
+    import certifi
+    from curl_cffi import requests as curl_requests
+    if certifi.where().isascii():
+        return None
+    ca = CACHE_DIR / "cacert.pem"
+    ca.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(certifi.where(), ca)
+    return curl_requests.Session(impersonate="chrome", verify=ca.as_posix())
+
+
+def load_gas_price(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
+    # 'time, gas_price' : pour le jour J, dernière clôture connue à J-2 ou avant.
+    def fetch(s, e):
+        import yfinance as yf
+        print(f"[gaz] Yahoo Finance {GAS_TICKER} : {s} -> {e}")
+        hist = yf.Ticker(GAS_TICKER, session=_yahoo_session()).history(start=s, end=f"{pd.Timestamp(e) + pd.Timedelta(days=1):%Y-%m-%d}")
+        if hist.empty:
+            return pd.DataFrame()
+        days = pd.DatetimeIndex(hist.index).tz_localize(None).normalize().astype("datetime64[ns]")
+        df = pd.DataFrame({"time": days, "gas_price": hist["Close"].values})
+        return df.dropna().drop_duplicates("time", keep="last")
+
+    # 10 jours de marge : week-ends et jours fériés sans cotation.
+    first = f"{pd.Timestamp(start) - pd.Timedelta(days=10 + GAS_PUBLICATION_LAG_DAYS):%Y-%m-%d}"
+    closes = cached_series(GAS_CACHE_DIR, "ttf_daily", first, end, fetch, settle_days=2)
+    out = pd.DataFrame({"time": _time_index(start, end, freq)})
+    if closes.empty:
+        print("[gaz] aucune donnée reçue")
+        return out.assign(gas_price=float("nan"))
+    closes = closes.assign(time=closes["time"] + pd.Timedelta(days=GAS_PUBLICATION_LAG_DAYS))
+    return pd.merge_asof(out, closes, on="time")
+
+
+# ----------------------------------------------------------------------
+# Nucléaire (optionnel)
 # ----------------------------------------------------------------------
 # Deux sources ENTSO-E, avec des garanties différentes sur la fuite d'information :
 #  - la production nucléaire réalisée : celle de J-2 est publiée avant l'enchère
@@ -450,7 +340,7 @@ def _load_gas_price_raw(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
 #    même pour 2023) -> impossible de reconstituer ce qui était connu la veille.
 #    On ne garde donc que les arrêts PLANIFIÉS (annoncés des semaines à l'avance) ;
 #    seules leurs prolongations fuitent. Les arrêts fortuits sont exclus.
-NUCLEAR_CACHE_DIR = DATA_DIR / "cache" / "nuclear"
+NUCLEAR_CACHE_DIR = CACHE_DIR / "nuclear"
 
 
 def load_nuclear_features(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
@@ -483,47 +373,30 @@ def load_nuclear_features(start: str, end: str, freq: str = "1h") -> pd.DataFram
 
 
 def _nuclear_generation_daily(start: str, end: str) -> pd.Series | None:
-    # Production nucléaire FR (MW), moyenne journalière en heure locale Paris.
-    # On remonte 10 jours avant start pour disposer de J-2 et J-9 dès le premier jour.
-    NUCLEAR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    fetch_start = (pd.Timestamp(start) - pd.Timedelta(days=10)).strftime("%Y-%m-%d")
-    covering = _find_covering_cache(NUCLEAR_CACHE_DIR, "gen", fetch_start, end)
-    if covering is None:
-        print(f"[load_nuclear] Production nucléaire ENTSO-E : {fetch_start} -> {end}")
-        client = EntsoePandasClient(api_key=ENTSOE_TOKEN)
+    # Production nucléaire FR (MW), moyenne par jour. 10 jours de marge pour disposer
+    # de J-2 et J-9 dès le premier jour.
+    def fetch(s, e):
+        print(f"[nucleaire] production : {s} -> {e}")
+        lo, hi = _bounds(s, e)
         try:
-            g = client.query_generation(
-                "FR",
-                start=pd.Timestamp(fetch_start, tz="Europe/Paris"),
-                end=pd.Timestamp(end, tz="Europe/Paris") + pd.Timedelta(days=1),
-                psr_type="B14",  # B14 = nucléaire
-            )
-        except Exception as exc:
-            print(f"[load_nuclear] production indisponible ({exc})")
-            return None
-        if isinstance(g, pd.DataFrame):
-            g = g.iloc[:, 0]
-        g = g.resample("1h").mean()
-        g.index = g.index.tz_convert("Europe/Paris").tz_localize(None)
-        covering = pd.DataFrame({"time": g.index, "nuclear_gen": g.values})
-        covering.to_parquet(NUCLEAR_CACHE_DIR / f"gen_{fetch_start}_{end}.parquet", index=False)
-    s = covering.set_index("time")["nuclear_gen"]
-    return s.resample("D").mean()
+            g = _entsoe_client().query_generation("FR", start=lo, end=hi, psr_type="B14")
+        except NoMatchingDataError:
+            return pd.DataFrame()
+        g = g.iloc[:, 0] if isinstance(g, pd.DataFrame) else g
+        return _entsoe_frame(g.rename("nuclear_gen"), "1h", s, e).dropna()
+
+    first = f"{pd.Timestamp(start) - pd.Timedelta(days=10):%Y-%m-%d}"
+    df = cached_series(NUCLEAR_CACHE_DIR, "generation", first, end, fetch, ENTSOE_SETTLE_DAYS)
+    return None if df.empty else df.set_index("time")["nuclear_gen"].resample("D").mean()
 
 
 def _nuclear_planned_unavailability(start: str, end: str) -> pd.Series | None:
     # MW nucléaires en arrêt planifié, par heure. Un même réacteur peut apparaître
     # dans plusieurs messages qui se chevauchent : on prend le max par réacteur et
     # par heure, puis on somme sur le parc.
-    NUCLEAR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    cache_path = NUCLEAR_CACHE_DIR / f"unavail_{start}_{end}.parquet"
-    if cache_path.exists():
-        msgs = pd.read_parquet(cache_path)
-    else:
-        msgs = _fetch_nuclear_unavailability_messages(start, end)
-        if msgs is None:
-            return None
-        msgs.to_parquet(cache_path, index=False)
+    msgs = _fetch_nuclear_unavailability_messages(start, end)
+    if msgs is None:
+        return None
 
     msgs = msgs[(msgs["businesstype"] == "Planned maintenance")
                 & (msgs["docstatus"].fillna("") != "Cancelled")]
@@ -549,7 +422,7 @@ def _nuclear_planned_unavailability(start: str, end: str) -> pd.Series | None:
 def _fetch_nuclear_unavailability_messages(start: str, end: str) -> pd.DataFrame | None:
     # Requêtes mois par mois (l'API plafonne le nombre de documents par appel et
     # répond lentement) ; chaque mois est mis en cache pour pouvoir reprendre.
-    client = EntsoePandasClient(api_key=ENTSOE_TOKEN)
+    client = _entsoe_client()
     month_dir = NUCLEAR_CACHE_DIR / "unavail_months"
     month_dir.mkdir(parents=True, exist_ok=True)
     months = pd.date_range(pd.Timestamp(start).replace(day=1), end, freq="MS")
@@ -567,8 +440,9 @@ def _fetch_nuclear_unavailability_messages(start: str, end: str) -> pd.DataFrame
                 end=pd.Timestamp(m1, tz="Europe/Paris"), docstatus=None,
             )
         except Exception as exc:
-            print(f"[load_nuclear] {m0:%Y-%m} indisponible ({exc})")
-            continue
+            # Un mois manquant se lirait "aucun arrêt" : on renonce à la feature.
+            print(f"[load_nuclear] {m0:%Y-%m} en échec ({exc}) -> arrêts planifiés ignorés, relancer")
+            return None
         nuclear = u[u["plant_type"] == "Nuclear"].reset_index()
         if m1 <= pd.Timestamp.today().normalize():  # mois en cours : pas de cache (incomplet)
             nuclear.to_pickle(month_path)
@@ -635,8 +509,9 @@ def load_installed_capacity() -> pd.DataFrame:
     for col in CAPACITY_FILIERES.values():
         if col not in events.columns:
             events[col] = 0.0
-        # Cumul chronologique au sein du département.
-        events[col] = events.groupby("code")[col].cumsum().ffill().fillna(0.0)
+        # Cumul au sein du département ; pas de mise en service ce jour-là = +0. (Un
+        # ffill global ferait hériter un département du cumul du précédent.)
+        events[col] = events[col].fillna(0.0).groupby(events["code"]).cumsum()
 
     print(
         f"[load_installed_capacity] {len(events)} paliers — "
@@ -655,9 +530,9 @@ def _attach_installed_capacity(df_meteo: pd.DataFrame) -> pd.DataFrame:
         return df_meteo
 
     df_meteo = df_meteo.copy()
-    df_meteo["time"] = pd.to_datetime(df_meteo["time"])
+    df_meteo["time"] = pd.to_datetime(df_meteo["time"]).astype("datetime64[ns]")
     left = df_meteo.sort_values("time").reset_index(drop=True)
-    cap = cap.sort_values("date").reset_index(drop=True)
+    cap = cap.astype({"date": "datetime64[ns]"}).sort_values("date").reset_index(drop=True)
     merged = pd.merge_asof(
         left, cap,
         left_on="time", right_on="date",
@@ -667,227 +542,3 @@ def _attach_installed_capacity(df_meteo: pd.DataFrame) -> pd.DataFrame:
     merged["solar_capacity"] = merged["solar_capacity"].fillna(0.0)
     merged["wind_capacity"] = merged["wind_capacity"].fillna(0.0)
     return merged.drop(columns=["date"])
-
-
-def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
-    # Récupère les prévisions ENTSO-E pour FR : conso (load) + éolien + solaire,
-    # au pas freq ("1h" ou "15min"). Ces prévisions sont le signal le plus prédictif
-    # du prix DA (équilibre offre/demande anticipé).
-    # Cache : si un fichier 'forecasts_{freq}_S_E.parquet' couvre [start, end],
-    # on en sert un slice (sans repasser par l'API).
-    ENTSOE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    covering = _find_covering_cache(ENTSOE_CACHE_DIR, f"forecasts_{freq}", start, end)
-    if covering is not None:
-        print(f"[load_entsoe_forecasts] cache hit, {len(covering)} points {freq}")
-        return covering
-
-    print(f"[load_entsoe_forecasts] FR : {start} -> {end} (freq={freq})")
-
-    client = EntsoePandasClient(api_key=ENTSOE_TOKEN)
-    start_ts = pd.Timestamp(start, tz="Europe/Paris")
-    end_ts = pd.Timestamp(end, tz="Europe/Paris") + pd.Timedelta(days=1)
-
-    out = pd.DataFrame(columns=["time"])
-
-    try:
-        load_fc = client.query_load_forecast("FR", start=start_ts, end=end_ts)
-        if isinstance(load_fc, pd.DataFrame):
-            load_fc = load_fc.iloc[:, 0]
-        load_fc = _resample_to_freq(load_fc, freq)
-        load_fc.index = load_fc.index.tz_localize(None)
-        out = pd.DataFrame({"time": load_fc.index, "load_forecast": load_fc.values})
-        print(f"[load_entsoe_forecasts] load_forecast : {len(load_fc)} points {freq}")
-    except Exception as exc:
-        print(f"[load_entsoe_forecasts] load_forecast indisponible ({exc})")
-
-    try:
-        ws = client.query_wind_and_solar_forecast("FR", start=start_ts, end=end_ts)
-        ws = _resample_to_freq(ws, freq)
-        ws.index = ws.index.tz_localize(None)
-
-        # Les colonnes selon les libellés ENTSO-E ('Solar', 'Wind Onshore', 'Wind Offshore' ou 'Wind').
-        cols = {c.lower(): c for c in ws.columns}
-        solar = ws[cols["solar"]] if "solar" in cols else pd.Series(0.0, index=ws.index)
-        wind = pd.Series(0.0, index=ws.index)
-        for key, col in cols.items():
-            if "wind" in key:
-                wind = wind.add(ws[col].fillna(0.0), fill_value=0.0)
-
-        df_ws = pd.DataFrame({
-            "time": ws.index,
-            "solar_forecast": solar.values,
-            "wind_forecast": wind.values,
-        })
-        out = out.merge(df_ws, on="time", how="outer") if not out.empty else df_ws
-        print(f"[load_entsoe_forecasts] wind_solar_forecast : {len(ws)} points {freq}")
-    except Exception as exc:
-        print(f"[load_entsoe_forecasts] wind_solar_forecast indisponible ({exc})")
-
-    if out.empty:
-        return pd.DataFrame(columns=["time", "load_forecast", "wind_forecast", "solar_forecast"])
-
-    out = out.sort_values("time").reset_index(drop=True)
-    cache_path = ENTSOE_CACHE_DIR / f"forecasts_{freq}_{start}_{end}.parquet"
-    out.to_parquet(cache_path, index=False)
-    print(f"[load_entsoe_forecasts] cache écrit : {cache_path.name} ({len(out)} points)")
-    return out
-
-
-def _meteo_prefix_cache(code: str, start_d):
-    # Plus long cache 'dep_{code}_S_E' avec S <= start. On ne lui fait confiance que
-    # jusqu'à la limite de l'archive ERA5 au moment où il a été écrit : au-delà, ses
-    # valeurs venaient de l'API forecast et doivent être re-téléchargées.
-    # Renvoie (slice [start, fin de confiance], fin de confiance) ou (None, None).
-    best = None
-    for s_ts, e_ts, path in _scan_cache_files(METEO_CACHE_DIR, f"dep_{code}"):
-        if s_ts.date() > start_d:
-            continue
-        written = pd.Timestamp(path.stat().st_mtime, unit="s").normalize().date()
-        trusted_end = min(e_ts.date(), written - pd.Timedelta(days=ARCHIVE_LAG_DAYS + 1))
-        if trusted_end >= start_d and (best is None or trusted_end > best[0]):
-            best = (trusted_end, path)
-    if best is None:
-        return None, None
-    trusted_end, path = best
-    df = pd.read_parquet(path)
-    df["time"] = pd.to_datetime(df["time"])
-    lo = pd.Timestamp(start_d)
-    hi = pd.Timestamp(trusted_end) + pd.Timedelta(days=1)
-    return df.loc[(df["time"] >= lo) & (df["time"] < hi)].reset_index(drop=True), trusted_end
-
-
-def load_meteo_france(
-    start: str,
-    end: str,
-    geometry,
-    code: str | None = None,
-    lat: float | None = None,
-    lon: float | None = None,
-    max_retries: int = 12,
-) -> pd.DataFrame:
-    # start / end au format ISO "YYYY-MM-DD" (inclus)
-    # Bascule automatiquement entre l'API archive (ERA5, retard ~5 jours) et l'API forecast
-    # (qui couvre les derniers jours + prochains jours). On découpe la plage en deux si besoin.
-    # lat/lon : coordonnées de la préfecture si fournies, sinon point représentatif du polygone.
-    if lat is not None and lon is not None:
-        latitude, longitude = float(lat), float(lon)
-    else:
-        point = geometry.representative_point()
-        latitude, longitude = point.y, point.x
-
-    start_d = pd.to_datetime(start).date()
-    end_d = pd.to_datetime(end).date()
-    today = pd.Timestamp.today().normalize().date()
-    archive_cutoff = today - pd.Timedelta(days=ARCHIVE_LAG_DAYS)
-
-    # 1) Un cache couvre déjà [start, end] -> on en sert un slice.
-    # 2) Sinon, on réutilise le plus long cache qui démarre avant start (même s'il
-    #    s'arrête avant end) et on ne télécharge que la suite. Changer END ne
-    #    relance donc plus le téléchargement complet de l'historique.
-    cache_path = None
-    prefix, fetch_from = None, start_d
-    if code is not None:
-        METEO_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        covering = _find_covering_cache(METEO_CACHE_DIR, f"dep_{code}", start, end)
-        if covering is not None and not covering.empty:
-            return covering
-        cache_path = METEO_CACHE_DIR / f"dep_{code}_{start}_{end}.parquet"
-        prefix, trusted_end = _meteo_prefix_cache(code, start_d)
-        if prefix is not None:
-            fetch_from = trusted_end + pd.Timedelta(days=1)
-            print(f"[load_meteo_france] dep {code} : cache réutilisé jusqu'au {trusted_end}, "
-                  f"téléchargement {fetch_from} -> {end_d}")
-
-    chunks: list[pd.DataFrame] = [prefix] if prefix is not None else []
-    archive_end = min(end_d, archive_cutoff)
-    if fetch_from <= archive_end:
-        chunks.append(
-            _fetch_meteo(
-                "https://archive-api.open-meteo.com/v1/archive",
-                latitude, longitude,
-                fetch_from.isoformat(), archive_end.isoformat(),
-                max_retries,
-            )
-        )
-    if end_d > archive_cutoff:
-        forecast_start = max(fetch_from, archive_cutoff + pd.Timedelta(days=1))
-        chunks.append(
-            _fetch_meteo(
-                "https://api.open-meteo.com/v1/forecast",
-                latitude, longitude,
-                forecast_start.isoformat(), end_d.isoformat(),
-                max_retries,
-            )
-        )
-
-    df = (
-        pd.concat(chunks, ignore_index=True)
-        .drop_duplicates(subset="time")
-        .sort_values("time")
-        .reset_index(drop=True)
-    )
-
-    if cache_path is not None:
-        df.to_parquet(cache_path, index=False)
-        print(f"[load_meteo_france] cache write -> {cache_path.name}")
-
-    return df
-
-
-def _fetch_meteo(
-    url: str,
-    latitude: float,
-    longitude: float,
-    start: str,
-    end: str,
-    max_retries: int,
-) -> pd.DataFrame:
-    params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "start_date": start,
-        "end_date": end,
-        "hourly": "temperature_2m,wind_speed_10m,shortwave_radiation,cloud_cover,precipitation",
-        "timezone": "Europe/Paris",
-    }
-
-    for attempt in range(1, max_retries + 1):
-        try:
-            r = requests.get(url, params=params, timeout=120)
-        except requests.RequestException as exc:
-            # Coupure réseau / connexion fermée par le serveur : on réessaie.
-            wait = min(15 * attempt, 120)
-            print(f"[_fetch_meteo] erreur réseau ({type(exc).__name__}) tentative "
-                  f"{attempt}/{max_retries}, attente {wait}s...")
-            time.sleep(wait)
-            continue
-
-        if r.status_code == 429:
-            retry_after = r.headers.get("Retry-After")
-            wait = int(retry_after) if retry_after and retry_after.isdigit() else min(180 * attempt, 300)
-            print(
-                f"[_fetch_meteo] HTTP 429 (rate-limit) tentative {attempt}/{max_retries}, "
-                f"attente {wait}s..."
-            )
-            time.sleep(wait)
-            continue
-
-        if r.status_code != 200:
-            raise RuntimeError(
-                f"[_fetch_meteo] HTTP {r.status_code} ({url} {start}->{end}) : {r.text}"
-            )
-
-        data = r.json()
-        if "hourly" not in data:
-            reason = data.get("reason") or data.get("error") or data
-            raise RuntimeError(
-                f"[_fetch_meteo] Réponse API invalide ({url} {start}->{end}) : {reason}."
-            )
-
-        df = pd.DataFrame(data["hourly"])
-        df["time"] = pd.to_datetime(df["time"])
-        return df
-
-    raise RuntimeError(
-        f"[_fetch_meteo] Rate-limit non résolu après {max_retries} tentatives ({url} {start}->{end})."
-    )

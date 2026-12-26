@@ -49,6 +49,7 @@ LABELS = {
     ("LightGBM", "forecast_nocap"): "LightGBM · + gas",
     ("LightGBM", "forecast_full"): "LightGBM · + gas + capacity",
     ("LightGBM", "forecast_full_national"): "LightGBM · full, national weather",
+    ("LightGBM", "forecast_strict"): "LightGBM · full, no ENTSO-E wind/solar forecast",
     ("LightGBM", "forecast_full_l1"): "LightGBM · full, L1 loss",
     ("LightGBM", "reconstruction"): "LightGBM · + neighbour prices*",
     ("LightGBM", "forecast_full_nuke_gen"): "LightGBM · full + nuclear output D-2",
@@ -470,14 +471,14 @@ def build():
         "history (as-of D-1 view, including forced outages); hydro reservoir levels, interconnection "
         "capacities and the EUA carbon price are still missing. They are the likeliest sources of the "
         "missed spikes.",
-        "<b>From point forecast to P&amp;L:</b> quantile forecasts (quantile LightGBM, or the Temporal Fusion "
-        "Transformer already in the code) scored with pinball loss, so that the negative-price risk is a "
+        "<b>From point forecast to P&amp;L:</b> quantile forecasts (quantile LightGBM) "
+        "scored with pinball loss, so that the negative-price risk is a "
         "probability rather than a missed point; then a battery-arbitrage backtest at 15-minute resolution "
         "to express the gain in EUR.",
     ])
     S.append(Spacer(1, 5))
     S.append(P(
-        "<b>Stack:</b> Python, pandas, LightGBM, scikit-learn, PyTorch Forecasting (TFT), entsoe-py, "
+        "<b>Stack:</b> Python, pandas, LightGBM, scikit-learn, entsoe-py, "
         "Open-Meteo API. <b>Reproduce:</b> <font face='Courier'>python experiments/run_ablations.py</font> "
         f"then <font face='Courier'>python reports/build_report.py</font>. <b>Code:</b> {link(REPO_URL)}",
         small))

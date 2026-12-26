@@ -1,19 +1,14 @@
+import hashlib
+import json
 from pathlib import Path
-
-# IMPORTANT (macOS x86_64) : charger l'OpenMP de LightGBM *puis* celui de PyTorch
-# fait segfaulter le process — deux runtimes OpenMP incompatibles cohabitent. Si
-# PyTorch est installé (chemin TFT), on l'importe ICI, avant LightGBM, pour que
-# son runtime OpenMP soit initialisé en premier. No-op si torch est absent.
-try:  # pragma: no cover - dépend de l'environnement
-    import torch  # noqa: F401
-except ImportError:
-    pass
 
 import holidays
 import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from sklearn.base import clone
+from sklearn.impute import SimpleImputer
 from sklearn.linear_model import Ridge
 from sklearn.metrics import (
     f1_score,
@@ -26,8 +21,6 @@ from sklearn.metrics import (
 from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
-
-from src.data.loader import load_data
 
 
 _FR_HOLIDAYS = holidays.country_holidays("FR")
@@ -77,20 +70,19 @@ TEMPORAL_FEATURES = [
 # Prix day-ahead des pays voisins (couplage de marché). ATTENTION : le DA de tous
 # les pays couplés est fixé simultanément par l'algorithme EUPHEMIA -> en usage
 # "prévision pure" du lendemain, le prix voisin n'est pas connu à l'avance non plus.
-# Très utile pour le backtest / la reconstruction, à manier avec prudence en live.
+# Réservé à la reconstruction a posteriori.
 NEIGHBOUR_PRICE_FEATURES = [
     "price_DE",
     "price_BE",
     "price_ES",
     "price_IT",
     "price_CH",
-    "price_GB",
 ]
 
 # Prix du gaz TTF (référence européenne, EUR/MWh). Dès qu'une centrale CCGT est
 # en marge, le gaz fixe le prix marginal de l'électricité : c'est un driver direct
-# du prix day-ahead. Connu la veille (le DA gaz se règle avant le DA élec) -> pas
-# de fuite pour la prévision J+1. Optionnel (cf. _select_available).
+# du prix day-ahead. Clôture de J-2, la dernière connue à l'enchère -> pas de fuite.
+# Optionnel (cf. _select_available).
 GAS_FEATURES = [
     "gas_price",
 ]
@@ -113,7 +105,6 @@ NUCLEAR_DERIVED_FEATURES = [
     "nuclear_unavail_delta_1d",
     "thermal_residual",
 ]
-USE_NUCLEAR_DERIVED = True
 
 # Features ciblées sur les prix négatifs (10h-16h, week-ends et ponts, avril-juin) :
 #   renewable_share  : (éolien + solaire prévus) / conso prévue -> excès de fatal
@@ -130,7 +121,6 @@ NEG_FEATURES = [
     "neg_hours_d7",
     "price_min_d1",
 ]
-USE_NEG_FEATURES = True
 
 # Capacité installée renouvelable (registre national, agrégée par département) et
 # "potentiel" de production = somme sur les départements de capacité × ressource
@@ -177,6 +167,9 @@ SPIKE_LOW_Q = 0.05
 SPIKE_HIGH_Q = 0.95
 
 MODEL_DIR = Path("results/models")
+# À incrémenter si l'algorithme d'entraînement change : invalide les modèles en cache.
+MODEL_VERSION = 2
+LGBM_TYPES = ("LightGBM", "LightGBM_hurdle")
 
 
 def model_learn(
@@ -184,198 +177,126 @@ def model_learn(
     model_type: str,
     n_splits: int = 5,
     meteo_mode: str = "department",
-    fast: bool = True,
     use_neighbour_prices: bool = False,
+    neg_features: bool = False,
+    nuclear_derived: bool = True,
+    objective: str | None = None,
 ):
-    # use_neighbour_prices : inclut les prix DA des pays voisins. Désactivé par défaut,
-    # car ils sont fixés en même temps que le prix FR (couplage EUPHEMIA) : utile pour
-    # reconstruire un prix a posteriori, mais inconnu au moment de la prévision J-1.
-    # Cache : si un modèle a déjà été entraîné sur la même plage / type / fréquence
-    # / mode météo, on le recharge.
-    # fast : ne concerne que le TFT (cf. learn_tft) — mode rapide pour les longs
-    # historiques. En mode rapide la météo est forcée en 'national' : on le reflète
-    # dans le tag de cache pour ne pas collisionner avec un run 'department'.
-    print(f"[model_learn] Démarrage : model_type={model_type}, meteo_mode={meteo_mode}, "
-          f"{len(data)} lignes en entrée")
-    start = pd.to_datetime(data["time"]).min().strftime("%Y%m%d")
-    end = pd.to_datetime(data["time"]).max().strftime("%Y%m%d")
-    freq_tag = _infer_freq_tag(data["time"])
-    tft_fast = (model_type == "TFT") and fast
-    effective_meteo_mode = "national" if tft_fast else meteo_mode
-    meteo_tag = "dept" if effective_meteo_mode == "department" else "nat"
-    print(f"[model_learn] Plage temporelle : {start} -> {end} (pas={freq_tag}, météo={meteo_tag})")
+    """Valide (rolling-origin) puis entraîne un modèle ; renvoie un bundle (dict).
 
-    MODEL_DIR.mkdir(parents=True, exist_ok=True)
-    fast_tag = "_fast" if tft_fast else ""
-    nb_tag = "_nb" if use_neighbour_prices else ""
-    cache_path = MODEL_DIR / (
-        f"pricing_from_meteo_{model_type}_{start}_{end}_{freq_tag}_{meteo_tag}{fast_tag}{nb_tag}.pkl"
-    )
-
-    if cache_path.exists():
-        print(f"[model_learn] Modèle déjà entraîné, rechargement : {cache_path}")
-        bundle = joblib.load(cache_path)
-        if "scores" in bundle:
-            _print_scores(bundle)
-        return bundle
-
-    # Le TFT a un pipeline d'entraînement à part (séquentiel, PyTorch).
-    if model_type == "TFT":
-        from src.models.tft import learn_tft
-        bundle = learn_tft(data, meteo_mode=meteo_mode, n_splits=n_splits, fast=fast)
-        joblib.dump(bundle, cache_path)
-        print(f"[model_learn] Modèle TFT sauvegardé : {cache_path}")
-        return bundle
-
-    print("[model_learn] Préparation des features (drop des heures sans prix réel)")
+    use_neighbour_prices : prix DA voisins, fixés en même temps que le prix FR ->
+        reconstruction a posteriori seulement, jamais une prévision.
+    neg_features : ajoute NEG_FEATURES (hors du modèle principal).
+    nuclear_derived : ajoute NUCLEAR_DERIVED_FEATURES si le nucléaire est chargé.
+    objective : perte LightGBM (L2 par défaut).
+    """
     df = _prepare_features(data, drop_missing_price=True, meteo_mode=meteo_mode)
+    if df.empty:
+        raise ValueError("Aucune heure avec prix réel : impossible d'entraîner.")
+    freq_tag = _infer_freq_tag(df["time"])
 
-    # On n'utilise une feature optionnelle que si elle est massivement présente
-    # (>= 60% de couverture sur le jeu d'entraînement). Sinon on l'écarte pour
-    # éviter d'introduire un signal très bruité par l'imputation.
-    meteo_cols = _meteo_cols_of(df)
-    fc_features = _select_available(df, ENTSOE_FORECAST_FEATURES)
-    nb_features = (
-        _select_available(df, NEIGHBOUR_PRICE_FEATURES) if use_neighbour_prices else []
+    # Une feature optionnelle n'est gardée que si elle couvre >= 60% du jeu.
+    feature_cols = _meteo_cols_of(df) + _select_available(
+        df,
+        ENTSOE_FORECAST_FEATURES
+        + (NEIGHBOUR_PRICE_FEATURES if use_neighbour_prices else [])
+        + GAS_FEATURES + NUCLEAR_FEATURES
+        + (NUCLEAR_DERIVED_FEATURES if nuclear_derived else [])
+        + CAPACITY_FEATURES + GRADIENT_FEATURES + LAG_FEATURES
+        + (NEG_FEATURES if neg_features else [])
+        + TEMPORAL_FEATURES + SUBHOURLY_TEMPORAL_FEATURES,
     )
-    gas_features = _select_available(df, GAS_FEATURES)
-    nuc_features = _select_available(df, NUCLEAR_FEATURES + NUCLEAR_DERIVED_FEATURES)
-    cap_features = _select_available(df, CAPACITY_FEATURES)
-    grad_features = _select_available(df, GRADIENT_FEATURES)
-    lag_features = _select_available(df, LAG_FEATURES)
-    neg_features = _select_available(df, NEG_FEATURES)
-    # Features intra-heure ajoutées automatiquement par _prepare_features quand le pas est 15-min.
-    subhourly = [c for c in SUBHOURLY_TEMPORAL_FEATURES if c in df.columns]
-    feature_cols = (
-        meteo_cols + fc_features + nb_features + gas_features + nuc_features + cap_features
-        + grad_features + lag_features + neg_features + TEMPORAL_FEATURES + subhourly
-    )
-    print(
-        f"[model_learn] Features ({len(feature_cols)}) : "
-        f"météo={len(meteo_cols)} ({meteo_tag}), forecasts={fc_features}, voisins={nb_features}, "
-        f"gaz={gas_features}, nucléaire={nuc_features}, capacité={cap_features}, gradients={grad_features}, "
-        f"lags={lag_features}, temporel={len(TEMPORAL_FEATURES)}, intra-heure={subhourly}"
-    )
-    print(f"[model_learn] {len(df)} lignes d'entraînement après filtrage")
-
-    X = _build_feature_matrix(df, feature_cols, model_type)
-    y = df["price"].values
-
-    # Labels de pic : prix hors [q05, q95] du jeu d'entraînement.
-    q_lo = float(np.quantile(y, SPIKE_LOW_Q))
-    q_hi = float(np.quantile(y, SPIKE_HIGH_Q))
-    is_spike = ((y < q_lo) | (y > q_hi)).astype(int)
-    print(
-        f"[model_learn] Pics : seuils [{q_lo:.1f}, {q_hi:.1f}] €/MWh, "
-        f"{is_spike.sum()} pics / {len(is_spike)} pas ({100 * is_spike.mean():.1f}%)"
-    )
-
-    # Validation rolling-origin (TimeSeriesSplit) : moyenne des scores sur n_splits
-    # plis chronologiques. Bien plus robuste qu'un split unique 80/20.
+    X, y = _build_feature_matrix(df, feature_cols), df["price"].values
     n_splits = min(n_splits, max(2, len(df) // 24))  # garde-fou pour petits jeux
-    tscv = TimeSeriesSplit(n_splits=n_splits)
+
+    # Cache : le nom contient une empreinte des données, features et réglages.
+    MODEL_DIR.mkdir(parents=True, exist_ok=True)
+    key = _fingerprint(df["time"], X, y, feature_cols, model_type, n_splits, objective)
+    cache_path = MODEL_DIR / f"{model_type}_{freq_tag}_{key}.pkl"
+    if cache_path.exists():
+        print(f"[model_learn] Modèle identique déjà entraîné : {cache_path}")
+        bundle = joblib.load(cache_path)
+        _print_scores(bundle)
+        return bundle
+
+    print(f"[model_learn] {model_type} : {len(df)} pas de temps, {len(feature_cols)} features")
     cv_scores = {"train": [], "test": []}
-    spike_cv = []
-    fold_details = []
-    last_split_times = None
-    last_fold_pred = None
-    for fold, (train_idx, test_idx) in enumerate(tscv.split(X), start=1):
-        X_tr, X_te = X[train_idx], X[test_idx]
-        y_tr, y_te = y[train_idx], y[test_idx]
-        model = _build_model(model_type)
-        # Early stopping sur la fin du train (10 %), jamais sur le pli de test :
-        # sinon le nombre d'arbres serait choisi en regardant le test.
-        n_es = max(24, int(len(train_idx) * 0.1))
-        model = _fit_with_validation(
-            model, model_type, X_tr[:-n_es], y_tr[:-n_es], X_tr[-n_es:], y_tr[-n_es:]
-        )
-        fold_scores = _compute_fold_scores(model, X_tr, y_tr, X_te, y_te)
-        cv_scores["train"].append(fold_scores["train"])
-        cv_scores["test"].append(fold_scores["test"])
+    spike_cv, fold_details, oof = [], [], []
+    for fold, (tr, te) in enumerate(TimeSeriesSplit(n_splits=n_splits).split(X), start=1):
+        model = _fit_model(model_type, X[tr], y[tr], objective)
+        fold_scores = _compute_fold_scores(model, X[tr], y[tr], X[te], y[te])
+        for split in ("train", "test"):
+            cv_scores[split].append(fold_scores[split])
+        times = df["time"].iloc[te]
         fold_details.append({
             **fold_scores["test"],
-            "test_start": df["time"].iloc[test_idx[0]].isoformat(),
-            "test_end": df["time"].iloc[test_idx[-1]].isoformat(),
+            "test_start": times.iloc[0].isoformat(), "test_end": times.iloc[-1].isoformat(),
         })
-        if fold == n_splits:
-            last_fold_pred = pd.DataFrame({
-                "time": df["time"].iloc[test_idx].values,
-                "y_true": y_te,
-                "y_pred": model.predict(X_te),
-            })
+        oof.append(pd.DataFrame({
+            "time": times.values, "y_true": y[te], "y_pred": model.predict(X[te]), "fold": fold,
+        }))
 
-        # Classifieur de pic évalué sur le même découpage temporel.
-        s_tr, s_te = is_spike[train_idx], is_spike[test_idx]
-        spike_line = ""
+        # Classifieur de pic : seuils calculés sur le train du pli uniquement.
+        s_tr, lo, hi = _spike_labels(y[tr])
         if len(np.unique(s_tr)) > 1:
-            clf = _build_spike_classifier()
-            clf.fit(X_tr, s_tr)
-            sm = _spike_metrics(s_te, clf.predict(X_te))
-            spike_cv.append(sm)
-            spike_line = f" | spike P={sm['precision']:.2f} R={sm['recall']:.2f}"
-
-        last_split_times = (
-            df["time"].iloc[train_idx[-1]],
-            df["time"].iloc[test_idx[0]],
-            df["time"].iloc[test_idx[-1]],
-        )
+            clf = _build_spike_classifier().fit(X[tr], s_tr)
+            s_te = ((y[te] < lo) | (y[te] > hi)).astype(int)
+            spike_cv.append(_spike_metrics(s_te, clf.predict(X[te])))
         print(
-            f"[model_learn] Pli {fold}/{n_splits} : "
-            f"train n={len(train_idx)} R²={fold_scores['train']['r2']:.3f} | "
-            f"test n={len(test_idx)} R²={fold_scores['test']['r2']:.3f} "
-            f"MAE={fold_scores['test']['mae']:.2f} €/MWh{spike_line}"
+            f"[model_learn] Pli {fold}/{n_splits} : train n={len(tr)} | test n={len(te)} "
+            f"R²={fold_scores['test']['r2']:.3f} MAE={fold_scores['test']['mae']:.2f} €/MWh"
         )
 
     scores = _aggregate_cv_scores(cv_scores)
     scores["folds"] = fold_details
     if spike_cv:
         scores["spike"] = _aggregate_spike_scores(spike_cv)
-    if last_split_times is not None:
-        scores["time_test_start"] = last_split_times[1].isoformat()
-        scores["time_test_end"] = last_split_times[2].isoformat()
+    scores["time_test_start"] = fold_details[-1]["test_start"]
+    scores["time_test_end"] = fold_details[-1]["test_end"]
 
-    # Modèle final : entraînement sur l'intégralité du jeu de données.
-    print("[model_learn] Ré-entraînement final sur l'intégralité du jeu de données")
-    model = _build_model(model_type)
-    if model_type in ("LightGBM", "LightGBM_hurdle"):
-        # Pour LightGBM on garde un petit holdout (10 % des derniers points) pour
-        # déclencher l'early stopping et figer le bon nombre d'itérations.
-        n_es = max(24, int(len(df) * 0.1))
-        model = _fit_with_validation(
-            model, model_type, X[:-n_es], y[:-n_es], X[-n_es:], y[-n_es:]
-        )
-    else:
-        model.fit(X, y)
-
-    # Classifieur de pic final (sur tout le jeu) — None si une seule classe présente.
-    spike_model = None
-    if len(np.unique(is_spike)) > 1:
-        spike_model = _build_spike_classifier()
-        spike_model.fit(X, is_spike)
-        print("[model_learn] Classifieur de pic entraîné")
-
+    print("[model_learn] Entraînement final sur tout le jeu de données")
+    is_spike, q_lo, q_hi = _spike_labels(y)
+    oof = pd.concat(oof, ignore_index=True)
     bundle = {
-        "model": model,
+        "model": _fit_model(model_type, X, y, objective),
         "model_type": model_type,
         "feature_cols": feature_cols,
         "meteo_mode": meteo_mode,
-        "start": start,
-        "end": end,
+        "start": df["time"].min().strftime("%Y%m%d"),
+        "end": df["time"].max().strftime("%Y%m%d"),
         "freq": freq_tag,
-        "n_total": int(len(X)),
-        "n_splits": int(n_splits),
+        "n_total": len(X),
+        "n_splits": n_splits,
         "scores": scores,
-        "spike_model": spike_model,
-        "last_fold_pred": last_fold_pred,
-        "spike_thresholds": {
-            "low": q_lo, "high": q_hi,
-            "low_q": SPIKE_LOW_Q, "high_q": SPIKE_HIGH_Q,
-        },
+        "spike_model": (_build_spike_classifier().fit(X, is_spike)
+                        if len(np.unique(is_spike)) > 1 else None),
+        "spike_thresholds": {"low": q_lo, "high": q_hi},
+        # Prédictions hors échantillon de chaque pli : seule base honnête pour
+        # comparer prédit et réel sur une date passée.
+        "oof_pred": oof,
+        "last_fold_pred": oof[oof["fold"] == n_splits].drop(columns="fold").reset_index(drop=True),
     }
     _print_scores(bundle)
     joblib.dump(bundle, cache_path)
     print(f"[model_learn] Modèle sauvegardé : {cache_path}")
     return bundle
+
+
+def _fingerprint(times, X, y, feature_cols, model_type, n_splits, objective) -> str:
+    h = hashlib.sha256()
+    h.update(np.asarray(times, dtype="datetime64[ns]").tobytes())
+    h.update(np.ascontiguousarray(X, dtype=float).tobytes())
+    h.update(np.ascontiguousarray(y, dtype=float).tobytes())
+    h.update(json.dumps([MODEL_VERSION, model_type, n_splits, objective, feature_cols]).encode())
+    if model_type != "LightGBM_hurdle":
+        h.update(repr(_build_model(model_type)).encode())  # hyper-paramètres
+    return h.hexdigest()[:12]
+
+
+def _spike_labels(y):
+    # Pic = prix hors [q05, q95] de y. Renvoie (labels, seuil bas, seuil haut).
+    lo, hi = float(np.quantile(y, SPIKE_LOW_Q)), float(np.quantile(y, SPIKE_HIGH_Q))
+    return ((y < lo) | (y > hi)).astype(int), lo, hi
 
 
 def _select_available(df: pd.DataFrame, candidates: list[str], min_cov: float = 0.6) -> list[str]:
@@ -528,104 +449,36 @@ def _print_scores(bundle: dict) -> None:
     print("=" * 72)
 
 
-def model_score(bundle: dict, data: pd.DataFrame | None = None) -> dict:
-    # Si data n'est pas fourni, on rappelle simplement les scores stockés au fit.
-    # Si data est fourni, on évalue le modèle déjà entraîné sur ce jeu (sans réentraîner)
-    # via les mêmes plis temporels, pour comparer fit-CV vs out-of-sample.
-    if data is None or (bundle.get("model_type") == "TFT"):
-        # Pour le TFT, le ré-scoring out-of-sample n'utilise pas le chemin sklearn :
-        # on se contente des scores stockés au fit.
-        _print_scores(bundle)
-        return bundle.get("scores") or {}
-
-    meteo_mode = bundle.get("meteo_mode", "national")
-    df = _prepare_features(data, drop_missing_price=True, meteo_mode=meteo_mode)
-    feature_cols = bundle["feature_cols"]
-    model_type = bundle.get("model_type") or "Simple"
-    X = _build_feature_matrix(df, feature_cols, model_type)
-    y = df["price"].values
-
-    n_splits = bundle.get("n_splits") or 5
-    n_splits = min(n_splits, max(2, len(df) // 24))
-    tscv = TimeSeriesSplit(n_splits=n_splits)
-    cv = {"train": [], "test": []}
-    for train_idx, test_idx in tscv.split(X):
-        fold = _compute_fold_scores(
-            bundle["model"], X[train_idx], y[train_idx], X[test_idx], y[test_idx]
-        )
-        cv["train"].append(fold["train"])
-        cv["test"].append(fold["test"])
-    scores = _aggregate_cv_scores(cv)
-    eval_bundle = {**bundle, "scores": scores}
-    _print_scores(eval_bundle)
-    return scores
+def model_score(bundle: dict) -> dict:
+    # Rappelle les scores hors échantillon calculés à l'entraînement. (Re-scorer le
+    # modèle final sur ses propres données d'entraînement n'aurait pas de sens.)
+    _print_scores(bundle)
+    return bundle["scores"]
 
 
-def predict_price_from_meteo(model_bundle: dict, date) -> pd.Series:
-    # date : str "YYYY-MM-DD" ou pd.Timestamp -> on prédit les 24h de cette journée.
-    # On honore le pas du modèle (stocké dans le bundle) pour que la météo/forecasts
-    # arrivent au bon pas avant prédiction.
-    print(f"[predict_price_from_meteo] Démarrage prédiction pour {date}")
-    date = pd.to_datetime(date).strftime("%Y-%m-%d")
-    next_date = (pd.to_datetime(date) + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-
-    freq = model_bundle.get("freq", "1h")
-    print(f"[predict_price_from_meteo] Chargement des données {date} -> {next_date} (freq={freq})")
-    data = load_data(date, next_date, freq=freq)
-    return predict_price_from_data(model_bundle, data)
+def _prepare_for_predict(model_bundle: dict, data: pd.DataFrame):
+    # (times, X) au format attendu par le bundle ; feature absente -> NaN.
+    df = _prepare_features(data, meteo_mode=model_bundle["meteo_mode"])
+    X = _build_feature_matrix(df.reindex(columns=model_bundle["feature_cols"]),
+                              model_bundle["feature_cols"])
+    return pd.DatetimeIndex(df["time"], name="time"), X
 
 
 def predict_price_from_data(model_bundle: dict, data: pd.DataFrame) -> pd.Series:
-    # Prédit à partir d'un DataFrame déjà chargé (mêmes colonnes que load_data).
-    print(f"[predict_price_from_data] {len(data)} lignes en entrée")
-
-    model_type = model_bundle.get("model_type") or "Simple"
-    if model_type == "TFT":
-        from src.models.tft import predict_tft
-        return predict_tft(model_bundle, data)
-
-    # meteo_mode hérité du bundle (legacy sans clé -> 'national', l'ancien comportement).
-    meteo_mode = model_bundle.get("meteo_mode", "national")
-    df = _prepare_features(data, meteo_mode=meteo_mode)
-
-    feature_cols = model_bundle["feature_cols"]
-    model = model_bundle["model"]
-
-    # Garde-fou : si des colonnes attendues manquent (ex. bundle entraîné avec ENTSO-E
-    # forecasts mais prédict-set sans), on les ajoute en NaN et _build_feature_matrix
-    # gérera l'imputation (LightGBM : NaN ; autres : moyenne de colonne sur le set actuel).
-    for col in feature_cols:
-        if col not in df.columns:
-            df[col] = np.nan
-
-    print(f"[predict_price_from_data] Prédiction sur {len(df)} pas de temps")
-    X = _build_feature_matrix(df, feature_cols, model_type)
-    preds = model.predict(X)
-    print(f"[predict_price_from_data] Prédiction terminée (moyenne={preds.mean():.2f} EUR/MWh)")
-
-    return pd.Series(preds, index=df["time"], name="predicted_price")
+    # Prédit à partir de données au format load_data. Il faut fournir au moins les
+    # 7 jours précédant la période voulue, sinon les lags de prix sont manquants.
+    times, X = _prepare_for_predict(model_bundle, data)
+    return pd.Series(model_bundle["model"].predict(X), index=times, name="predicted_price")
 
 
 def predict_spike_proba(model_bundle: dict, data: pd.DataFrame) -> pd.Series:
-    # Probabilité qu'un pas de temps soit un "pic" (prix extrême), via le classifieur
-    # dédié stocké dans le bundle. Renvoie une Série indexée par time, vide si le
-    # bundle n'a pas de classifieur (modèle ancien, ou une seule classe à l'entraînement).
-    spike_model = model_bundle.get("spike_model")
-    if spike_model is None:
-        print("[predict_spike_proba] Pas de classifieur de pic dans ce modèle.")
+    # Probabilité qu'un pas de temps soit un pic (prix extrême). Série vide si le
+    # bundle n'a pas de classifieur.
+    if model_bundle.get("spike_model") is None:
         return pd.Series(dtype=float, name="spike_proba")
-
-    meteo_mode = model_bundle.get("meteo_mode", "national")
-    df = _prepare_features(data, meteo_mode=meteo_mode)
-    feature_cols = model_bundle["feature_cols"]
-    model_type = model_bundle.get("model_type") or "Simple"
-    for col in feature_cols:
-        if col not in df.columns:
-            df[col] = np.nan
-
-    X = _build_feature_matrix(df, feature_cols, model_type)
-    proba = spike_model.predict_proba(X)[:, 1]
-    return pd.Series(proba, index=df["time"], name="spike_proba")
+    times, X = _prepare_for_predict(model_bundle, data)
+    return pd.Series(model_bundle["spike_model"].predict_proba(X)[:, 1], index=times,
+                     name="spike_proba")
 
 
 def _aggregate_meteo(data: pd.DataFrame, meteo_mode: str):
@@ -676,10 +529,10 @@ def _meteo_cols_of(df: pd.DataFrame) -> list[str]:
     return [c for c in METEO_FEATURES if c in df.columns]
 
 
-# Plafond (m/s) appliqué à la vitesse de vent avant de la cuber dans wind_potential.
+# Plafond (km/h, unité Open-Meteo) appliqué à la vitesse de vent avant de la cuber dans wind_potential.
 # Réglé très haut (≈ aucun écrêtage) : config 'cap_declip' retenue. On laisse
 # LightGBM apprendre lui-même la saturation de la courbe de puissance plutôt que
-# de l'imposer à 12 m/s — ça préserve mieux les creux de prix par vent fort.
+# de l'imposer — ça préserve mieux les creux de prix par vent fort.
 _WIND_RATED_SPEED = 100.0
 
 
@@ -721,9 +574,9 @@ def _prepare_features(
     meteo_mode: str = "department",
 ) -> pd.DataFrame:
     # Agrégation par pas de temps. La météo est traitée selon meteo_mode (cf. _aggregate_meteo) :
-    # 'department' garde la valeur par département (95x5 colonnes), 'national' agrège en
+    # 'department' garde la valeur par département (96x5 colonnes), 'national' agrège en
     # une moyenne pondérée population. Le prix et les prévisions ENTSO-E (nationaux,
-    # dupliqués sur les 95 dep) sont ramenés par moyenne simple = identité.
+    # dupliqués sur les 96 dep) sont ramenés par moyenne simple = identité.
     available_fc = [c for c in ("load_forecast", "wind_forecast", "solar_forecast") if c in data.columns]
     available_nb = [c for c in NEIGHBOUR_PRICE_FEATURES if c in data.columns]
     available_gas = [c for c in GAS_FEATURES if c in data.columns]
@@ -749,9 +602,9 @@ def _prepare_features(
     df = df.sort_values("time").reset_index(drop=True)
 
     df["hour"] = df["time"].dt.hour
-    df["day_of_week"] = df["time"].dt.dayofweek
+    df["day_of_week"] = df["time"].dt.day_of_week
     df["month"] = df["time"].dt.month
-    df["day_of_year"] = df["time"].dt.dayofyear
+    df["day_of_year"] = df["time"].dt.day_of_year
     # is_weekend = samedi/dimanche OU jour férié français : la consommation et le prix
     # se comportent comme un week-end les jours fériés, on fusionne les deux signaux.
     is_holiday = df["time"].dt.date.map(lambda d: d in _FR_HOLIDAYS)
@@ -776,8 +629,8 @@ def _prepare_features(
     if {"load_forecast", "wind_forecast", "solar_forecast"}.issubset(df.columns):
         df["net_load_forecast"] = (
             df["load_forecast"]
-            - df["wind_forecast"].fillna(0.0)
-            - df["solar_forecast"].fillna(0.0)
+            - df["wind_forecast"]
+            - df["solar_forecast"]
         )
 
     # Gradients pas-à-pas : la *rampe* d'une grandeur, pas son niveau. df est trié
@@ -790,7 +643,7 @@ def _prepare_features(
     }
     for grad_col, src_col in grad_src.items():
         if src_col in df.columns:
-            df[grad_col] = df[src_col].diff()
+            df[grad_col] = df[src_col].diff().where(df["time"].diff() <= pd.Timedelta("1h"))
 
     # Lags de prix : jointure sur timestamp décalé (robuste aux trous, contrairement
     # à un .shift() par nombre de lignes). price_lag_1d = prix au même créneau J-1.
@@ -803,10 +656,9 @@ def _prepare_features(
             shifted["time"] = shifted["time"] + delta
             df = df.merge(shifted, on="time", how="left")
 
-    if USE_NEG_FEATURES:
-        df = _add_negative_price_features(df)
+    df = _add_negative_price_features(df)
 
-    if USE_NUCLEAR_DERIVED and "nuclear_planned_unavail" in df.columns:
+    if "nuclear_planned_unavail" in df.columns:
         u = df[["time", "nuclear_planned_unavail"]]
         for col, delta in (("_u_1d", pd.Timedelta(days=1)), ("_u_2d", pd.Timedelta(days=2))):
             shifted = u.rename(columns={"nuclear_planned_unavail": col}).copy()
@@ -830,18 +682,26 @@ def _prepare_features(
     return df.reset_index(drop=True)
 
 
+def _imputer():
+    # Moyenne apprise sur le train seulement. LightGBM gère les NaN nativement.
+    return SimpleImputer(strategy="mean", keep_empty_features=True)
+
+
 def _build_model(model_type: str):
     if model_type == "Simple":
-        return Pipeline([("scaler", StandardScaler()), ("reg", Ridge(alpha=1.0))])
+        return Pipeline([("imputer", _imputer()), ("scaler", StandardScaler()),
+                         ("reg", Ridge(alpha=1.0))])
     if model_type == "RandomForest":
         from sklearn.ensemble import RandomForestRegressor
-        return RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1)
+        return Pipeline([("imputer", _imputer()),
+                         ("reg", RandomForestRegressor(n_estimators=200, random_state=42, n_jobs=-1))])
     if model_type == "GradientBoosting":
         from sklearn.ensemble import GradientBoostingRegressor
-        return GradientBoostingRegressor(n_estimators=200, random_state=42)
+        return Pipeline([("imputer", _imputer()),
+                         ("reg", GradientBoostingRegressor(n_estimators=200, random_state=42))])
     if model_type == "LightGBM":
         # Tuning prudent : régularisation modérée, learning rate fixe, early stopping
-        # géré au moment du fit (cf. _fit_with_validation).
+        # géré au moment du fit (cf. _fit_model).
         return lgb.LGBMRegressor(
             n_estimators=2000,
             learning_rate=0.03,
@@ -860,35 +720,36 @@ def _build_model(model_type: str):
     raise ValueError(f"model_type inconnu : {model_type}")
 
 
-def _model_handles_nan(model_type: str) -> bool:
-    # Seul LightGBM tolère les NaN dans X nativement ; pour les autres on impute.
-    return model_type in ("LightGBM", "LightGBM_hurdle")
+def _build_feature_matrix(df: pd.DataFrame, feature_cols: list[str]) -> np.ndarray:
+    return df[feature_cols].to_numpy(dtype=float)
 
 
-def _build_feature_matrix(df: pd.DataFrame, feature_cols: list[str], model_type: str):
-    X = df[feature_cols].copy()
-    if not _model_handles_nan(model_type):
-        # Pour Ridge / RF / GBM sklearn : on impute les prévisions manquantes par la moyenne
-        # de la colonne (toutes les autres features sont déjà sans NaN à ce stade).
-        for col in X.columns:
-            if X[col].isna().any():
-                X[col] = X[col].fillna(X[col].mean())
-    return X.values
+def _early_stopping():
+    return [lgb.early_stopping(stopping_rounds=50, verbose=False)]
 
 
-def _fit_with_validation(model, model_type, X_train, y_train, X_val, y_val):
+def _refit(model, X, y):
+    # Ré-entraîne sur tout le jeu avec le nombre d'arbres trouvé par early stopping.
+    n_trees = max(1, model.best_iteration_ or model.n_estimators)
+    return clone(model).set_params(n_estimators=n_trees).fit(X, y)
+
+
+def _fit_model(model_type: str, X, y, objective: str | None = None):
+    # LightGBM : 1) nombre d'arbres choisi par early stopping sur les 10 % les plus
+    # récents du train ; 2) ré-entraînement sur 100 % du train, pour ne pas ignorer
+    # les mois les plus récents.
+    model = _build_model(model_type)
+    if model_type not in LGBM_TYPES:
+        return model.fit(X, y)
+    n_es = max(24, int(len(y) * 0.1))
+    X_fit, y_fit, X_val, y_val = X[:-n_es], y[:-n_es], X[-n_es:], y[-n_es:]
     if model_type == "LightGBM_hurdle":
-        return model.fit(X_train, y_train, X_val, y_val)
-    if model_type == "LightGBM":
-        model.fit(
-            X_train, y_train,
-            eval_set=[(X_val, y_val)],
-            eval_metric="rmse",
-            callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)],
-        )
-    else:
-        model.fit(X_train, y_train)
-    return model
+        return model.fit(X_fit, y_fit, X_val, y_val)
+    if objective:
+        model.set_params(objective=objective)
+    model.fit(X_fit, y_fit, eval_set=[(X_val, y_val)], eval_metric="rmse",
+              callbacks=_early_stopping())
+    return _refit(model, X, y)
 
 
 # ----------------------------------------------------------------------
@@ -900,8 +761,7 @@ NEG_THRESHOLD = 0.0  # régime "négatif" = prix <= 0 €/MWh
 def _add_negative_price_features(df: pd.DataFrame) -> pd.DataFrame:
     # Cf. NEG_FEATURES. df est trié par time, une ligne par pas de temps.
     if {"wind_forecast", "solar_forecast", "load_forecast"}.issubset(df.columns):
-        renewables = df["wind_forecast"].fillna(0.0) + df["solar_forecast"].fillna(0.0)
-        df["renewable_share"] = renewables / df["load_forecast"]
+        df["renewable_share"] = (df["wind_forecast"] + df["solar_forecast"]) / df["load_forecast"]
 
     dates = df["time"].dt.normalize()
     day = pd.Series(pd.to_datetime(dates.unique()))
@@ -909,7 +769,7 @@ def _add_negative_price_features(df: pd.DataFrame) -> pd.DataFrame:
     prev_hol = (day - pd.Timedelta(days=1)).dt.date.map(lambda d: d in _FR_HOLIDAYS)
     next_hol = (day + pd.Timedelta(days=1)).dt.date.map(lambda d: d in _FR_HOLIDAYS)
     # Pont : vendredi après un jeudi férié, ou lundi avant un mardi férié.
-    bridge = ((day.dt.dayofweek == 4) & prev_hol) | ((day.dt.dayofweek == 0) & next_hol)
+    bridge = ((day.dt.day_of_week == 4) & prev_hol) | ((day.dt.day_of_week == 0) & next_hol)
     bridge &= ~is_holiday
     df["is_bridge"] = dates.map(dict(zip(day, bridge.astype(int)))).astype(int)
 
@@ -953,7 +813,7 @@ class HurdleLGBM:
         if X_val is None or len(X_val) == 0 or len(np.unique(y_val)) < 2:
             return {}
         return dict(eval_set=[(X_val, y_val)],
-                    callbacks=[lgb.early_stopping(stopping_rounds=50, verbose=False)])
+                    callbacks=_early_stopping())
 
     def fit(self, X, y, X_val=None, y_val=None):
         y = np.asarray(y)
@@ -980,6 +840,13 @@ class HurdleLGBM:
         )
         es_pos = self._es(X_val[~neg_val], y_val[~neg_val]) if has_val else {}
         self.pos_.fit(X[~neg], y[~neg], **es_pos)
+
+        # Arbres choisis : on ré-entraîne en incluant la période de validation.
+        if has_val:
+            X, y = np.concatenate([X, X_val]), np.concatenate([y, y_val])
+            neg = y <= self.threshold
+            self.clf_ = _refit(self.clf_, X, neg.astype(int))
+            self.pos_ = _refit(self.pos_, X[~neg], y[~neg])
 
         self.neg_ = None
         self.neg_value_ = float(np.median(y[neg])) if neg.any() else 0.0
