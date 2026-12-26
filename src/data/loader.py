@@ -312,6 +312,26 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
 RENEWABLE_PSR = {"solar": ("B16",), "wind": ("B18", "B19")}  # B18 = éolien en mer
 
 
+def _query_generation(psr: str, start: str, end: str) -> pd.Series | None:
+    # Production réalisée d'une filière. Selon la date, l'API ajoute ou non une colonne
+    # "Actual Consumption", et entsoe-py échoue à assembler des mois de formats
+    # différents. Des fenêtres de 28 jours évitent son découpage mensuel (fait en UTC).
+    lo, hi = _bounds(start, end)
+    cuts = [*pd.date_range(lo, hi, freq="28D", inclusive="left"), hi]
+    parts = []
+    for a, b in zip(cuts, cuts[1:]):
+        g = _entsoe_query("query_generation", "FR", start=a, end=b, psr_type=psr)
+        if g is None:
+            continue
+        if isinstance(g, pd.DataFrame):
+            produced = [c for c in g.columns if "Consumption" not in str(c)]
+            if not produced:
+                continue
+            g = g[produced[0]]
+        parts.append(g[(g.index >= a) & (g.index < b)])
+    return pd.concat(parts).sort_index() if parts else None
+
+
 def load_renewable_generation(start: str, end: str) -> pd.DataFrame:
     # Production RÉALISÉE ('time, solar_actual, wind_actual', MW, horaire). Sert de cible
     # au modèle de production, jamais de feature : inconnue avant l'enchère.
@@ -321,11 +341,9 @@ def load_renewable_generation(start: str, end: str) -> pd.DataFrame:
         for psr in codes:
             def fetch(s, e):
                 print(f"[entsoe] production {kind} {psr} : {s} -> {e}")
-                lo, hi = _bounds(s, e)
-                g = _entsoe_query("query_generation", "FR", start=lo, end=hi, psr_type=psr)
+                g = _query_generation(psr, s, e)
                 if g is None:
                     return pd.DataFrame()
-                g = g.iloc[:, 0] if isinstance(g, pd.DataFrame) else g
                 return _entsoe_frame(g.rename("mw"), "1h", s, e).dropna()
 
             df = cached_series(ENTSOE_CACHE_DIR, f"generation_{psr}", start, end, fetch,
@@ -435,11 +453,9 @@ def _nuclear_generation_daily(start: str, end: str) -> pd.Series | None:
     # de J-2 et J-9 dès le premier jour.
     def fetch(s, e):
         print(f"[nucleaire] production : {s} -> {e}")
-        lo, hi = _bounds(s, e)
-        g = _entsoe_query("query_generation", "FR", start=lo, end=hi, psr_type="B14")
+        g = _query_generation("B14", s, e)
         if g is None:
             return pd.DataFrame()
-        g = g.iloc[:, 0] if isinstance(g, pd.DataFrame) else g
         return _entsoe_frame(g.rename("nuclear_gen"), "1h", s, e).dropna()
 
     first = f"{pd.Timestamp(start) - pd.Timedelta(days=10):%Y-%m-%d}"

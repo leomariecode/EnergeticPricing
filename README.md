@@ -2,30 +2,30 @@
 
 Machine-learning model that forecasts the 24 hourly prices of the French day-ahead auction (EPEX Spot FR) for day D+1, using information available before gate closure (D-1, 12:00 CET).
 
-📄 **[Project report (PDF, 3 pages)](reports/EnergeticPricing_report.pdf)**: data, methodology, results, limitations.
-
 ## Results
 
-> ⚠️ **The figures below and the PDF predate the December 2026 pipeline fixes** (installed capacity leaking between départements, weather shifted by one hour during daylight-saving time, most recent 10% of data never used for training). They will be replaced once the backtest has been re-run on the corrected data.
+Two consecutive LightGBM models: weather + installed capacity → **wind and solar output**, then output + load forecast + gas + past prices + weather → **price**.
 
-Rolling-origin backtest, Jan 2023 – May 2026, 5 expanding folds, hourly MAE in EUR/MWh:
+Walk-forward backtest, Jul 2024 – Dec 2026, hourly. Both models are retrained every month on past data only. Weather inputs are the **forecasts issued 48 h ahead**, not the weather that actually occurred.
 
-| Model | MAE, all folds | MAE, folds with ≥ 18 months of training |
+| Price model | MAE (EUR/MWh) | R² |
 |---|---|---|
-| Naive: same hour D-1 | 21.7 | 22.3 |
-| Ridge, weather + ENTSO-E forecasts + gas | 23.0 | 17.7 |
-| **LightGBM, + installed capacity (main model)** | **20.5** | **16.5 (−26% vs naive)** |
-| LightGBM + neighbour prices *(leaky upper bound)* | 11.4 | 11.4 |
+| Naive: same hour D-1 | 25.4 | 0.68 |
+| No renewable output estimate | 19.5 | 0.84 |
+| + output from a physical formula | 19.4 | 0.84 |
+| **+ output from the ML model (main)** | **18.9 (−25% vs naive)** | **0.84** |
+| Same, with observed weather *(not achievable live)* | 18.8 | 0.84 |
 
-![MAE by model](reports/figures/mae.png)
+| Output model | Mean absolute error, % of mean output | Correlation |
+|---|---|---|
+| Solar | 14.7% | 0.98 |
+| Wind | 22.0% | 0.93 |
 
-Key takeaways:
+- The gain of the two-stage model over the single-stage one is small but significant: 0.56 EUR/MWh (95% interval 0.24–0.88, weekly bootstrap).
+- Errors grew sharply in H2 2026 (MAE 29.6), as did those of the naive benchmark (37.1).
+- Hours at or below 0 EUR (7.4% of the test) are still over-forecast by 6.4 EUR/MWh on average.
 
-- **The model beats persistence by 26%** once it has seen a full seasonal cycle. With less than about a year of history it does not beat persistence.
-- **Capacity-weighted renewable potential** is the most valuable feature block. It is built from the national installation registry × local weather in each of the 96 départements.
-- **Neighbour day-ahead prices are look-ahead leakage.** They clear simultaneously with France (EUPHEMIA coupling). Including them inflates R² from 0.50 to 0.79, so they are excluded from the forecasting models.
-- **What did not help:** 2-day-lagged gas, an L1 loss, and **nuclear availability**. Nuclear output of D-2, planned outages (REMIT), their day-on-day change and the residual load left to thermal plants all scored 16.6 vs 16.5 for the main model on mature folds. The fleet changes over weeks, so its state is already reflected in yesterday's price.
-- **Negative prices remain the blind spot.** Their frequency rose from 1.5% to about 10% of hours between 2023 and 2025-2026, mostly on sunny weekends and bridge days. The model over-forecasts them by about +12 EUR/MWh. A two-regime **hurdle model** (classifier P(price ≤ 0) + one regressor per regime, `MODEL = "LightGBM_hurdle"`) with targeted features improves the overall MAE only marginally (16.3 vs 16.5) and leaves the bias in place: the classifier is rarely confident enough to switch regime.
+Reproduce with `python experiments/run_two_stage.py`. The [PDF report](reports/EnergeticPricing_report.pdf) and `experiments/run_ablations.py` outputs dated October 2026 **predate the December 2026 pipeline fixes** and are kept for history only.
 
 ## Data
 
@@ -53,9 +53,11 @@ src/
   data/cache.py               incremental parquet cache (provisional days are re-fetched)
   data/download.py            downloads every source in one command
   models/pricing_from_meteo.py feature engineering, training, rolling CV, prediction
+  models/renewables.py        wind and solar output model (feeds the price model)
   market/market.py            EnergyMarket: high-level API (load → learn → predict a day)
 experiments/
   run_ablations.py            full ablation: feature blocks × models + naive benchmarks
+  run_two_stage.py            walk-forward backtest of the two consecutive models
   results/                    metrics per fold, last-fold predictions, feature importances
 reports/
   build_report.py             builds the PDF report from experiments/results
@@ -91,7 +93,7 @@ market.predict_from_meteo("2026-12-27")   # up to D+3; past dates return the out
 ## Limitations and next steps
 
 - ENTSO-E wind and solar forecasts are deliberately not used: they may legally be published as late as 18:00 on D-1 (Regulation 543/2013, art. 14), after the auction. Wind and solar output is estimated from weather × installed capacity instead.
-- Historical weather is reanalysis (ERA5), not the D-1 forecast. Next step: train on archived forecast runs.
+- Archived weather forecasts only start in February 2024; earlier training data uses observed weather (ERA5).
 - The ENTSO-E API serves only the *last* revision of each REMIT unavailability message, and the archive was republished in Oct. 2025. An as-of-D-1 view of nuclear outages, including forced outages, needs a source with the full revision history. Hydro reservoir levels, interconnection capacities and CO2 price are not included yet.
 - The model only produces point forecasts. Next steps: quantile models (quantile LightGBM) scored with pinball loss, then a P&L backtest (battery arbitrage, DA vs intraday).
 

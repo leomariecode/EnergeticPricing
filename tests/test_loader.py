@@ -112,3 +112,18 @@ def test_cache_chunks_leave_no_gap(tmp_path):
     n = len(src.calls)
     cached_series(tmp_path, "k", "2026-01-01", "2026-05-31", src, 2, **kw)
     assert len(src.calls) == n
+
+
+def test_generation_handles_changing_monthly_format(monkeypatch):
+    def fake(method, zone, start, end, psr_type):
+        assert end <= start + pd.Timedelta(days=28, hours=1)  # sinon entsoe-py redécoupe
+        t = pd.date_range(start, end, freq="h", inclusive="left")
+        if start.month == 2:  # ce mois-là, colonnes doubles, consommation en premier
+            return pd.DataFrame({("Wind", "Actual Consumption"): 1.0,
+                                 ("Wind", "Actual Aggregated"): 5.0}, index=t)
+        return pd.DataFrame({"Wind": 5.0}, index=t)
+
+    monkeypatch.setattr(loader, "_entsoe_query", fake)
+    g = loader._query_generation("B18", "2024-01-15", "2024-04-10")
+    assert (g == 5.0).all() and g.index.is_unique
+    assert g.index.to_series().diff().dropna().eq(pd.Timedelta(hours=1)).all()

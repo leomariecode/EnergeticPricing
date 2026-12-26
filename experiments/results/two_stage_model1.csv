@@ -1,0 +1,7 @@
+source,filiere,reel_moy,prevu_moy,MAE_MW,nMAE_pct,corr
+"ML, météo prévue",solar,3572.842,3567.707,526.252,14.729,0.979
+"ML, météo prévue",wind,5460.516,4901.548,1199.673,21.97,0.925
+"ML, météo observée",solar,3572.842,3643.749,494.34,13.836,0.982
+"ML, météo observée",wind,5460.516,4974.95,851.178,15.588,0.966
+"formule, météo prévue",solar,3572.842,4039.276,766.252,21.447,0.972
+"formule, météo prévue",wind,5460.516,2263.415,3312.238,60.658,0.783
