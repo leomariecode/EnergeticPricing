@@ -211,7 +211,7 @@ def _upsample_meteo_to_15min(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------
-# ENTSO-E : prix et prévisions
+# ENTSO-E : prix et prévision de consommation
 # ----------------------------------------------------------------------
 def _entsoe_frame(s: pd.Series | pd.DataFrame, freq: str, start: str, end: str) -> pd.DataFrame:
     # Série ENTSO-E (index avec fuseau) -> DataFrame 'time, ...' au pas freq.
@@ -263,11 +263,11 @@ def load_entsoe_neighbour_prices(start: str, end: str, freq: str = "1h") -> pd.D
 
 
 def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
-    # Prévisions J-1 FR : 'time, load_forecast, wind_forecast, solar_forecast' (MW).
-    # ATTENTION : la conso est publiée avant l'enchère, mais l'éolien/solaire peut
-    # l'être jusqu'à 18 h (règlement UE 543/2013, art. 14) puis être révisé. Leur
-    # disponibilité à midi n'est donc pas garantie.
-    def fetch_load(s, e):
+    # Prévision J-1 de la consommation FR : 'time, load_forecast' (MW), publiée avant
+    # l'enchère. Les prévisions éolien/solaire d'ENTSO-E ne sont volontairement PAS
+    # utilisées : elles peuvent paraître jusqu'à 18 h (règlement UE 543/2013, art. 14),
+    # après l'enchère de midi. Le modèle les estime lui-même (météo x capacités).
+    def fetch(s, e):
         print(f"[entsoe] prévision de consommation : {s} -> {e}")
         lo, hi = _bounds(s, e)
         x = _entsoe_query("query_load_forecast", "FR", start=lo, end=hi)
@@ -276,28 +276,9 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
         x = x.iloc[:, 0] if isinstance(x, pd.DataFrame) else x
         return _entsoe_frame(x.rename("load_forecast"), freq, s, e).dropna()
 
-    def fetch_ws(s, e):
-        print(f"[entsoe] prévision éolien + solaire : {s} -> {e}")
-        lo, hi = _bounds(s, e)
-        x = _entsoe_query("query_wind_and_solar_forecast", "FR", start=lo, end=hi)
-        if x is None:
-            return pd.DataFrame()
-        wind = x[[c for c in x.columns if "wind" in c.lower()]].sum(axis=1, min_count=1)
-        solar = x[[c for c in x.columns if "solar" in c.lower()]].sum(axis=1, min_count=1)
-        # Solaire absent alors que l'éolien est publié = nuit, donc 0. Sinon : manquant.
-        solar = solar.mask(solar.isna() & wind.notna(), 0.0)
-        both = pd.DataFrame({"wind_forecast": wind, "solar_forecast": solar})
-        return _entsoe_frame(both, freq, s, e).dropna(how="all", subset=list(both))
-
-    out = pd.DataFrame({"time": _time_index(start, end, freq)})
-    for key, fetch in (("load", fetch_load), ("wind_solar", fetch_ws)):
-        df = cached_series(ENTSOE_CACHE_DIR, f"{key}_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS,
-                           chunk_days=ENTSOE_CHUNK_DAYS)
-        out = out.merge(df, on="time", how="left")
-    for col in ("load_forecast", "wind_forecast", "solar_forecast"):
-        if col not in out:
-            out[col] = float("nan")
-    return out
+    df = cached_series(ENTSOE_CACHE_DIR, f"load_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS,
+                       chunk_days=ENTSOE_CHUNK_DAYS)
+    return df if "load_forecast" in df else df.assign(load_forecast=pd.Series(dtype=float))
 
 
 # ----------------------------------------------------------------------

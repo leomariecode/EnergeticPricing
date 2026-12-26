@@ -15,7 +15,7 @@ def make_data(days=120, start="2024-01-01", seed=0):
     wind, solar = rng.uniform(1000, 12000, len(t)), 8000.0 * t.hour.isin(range(9, 18))
     nat = pd.DataFrame({
         "time": t, "price": (load - wind - solar) / 500 - 30 + rng.normal(0, 2, len(t)),
-        "load_forecast": load, "wind_forecast": wind, "solar_forecast": solar, "gas_price": 30.0,
+        "load_forecast": load, "gas_price": 30.0,
     })
     deps = [nat.assign(code=c, population=1e5, solar_capacity=10.0, wind_capacity=5.0,
                        **{v: rng.normal(5, 1, len(t)) for v in pm.METEO_FEATURES})
@@ -77,3 +77,14 @@ def test_market_past_and_multi_day_forecast(monkeypatch):
 
     future, real = mk.predict_from_meteo(today + pd.Timedelta(days=2))
     assert len(future) == 24 and future.notna().all() and real is None
+
+
+def test_renewables_are_estimated_from_weather_only():
+    t = pd.to_datetime(["2024-06-01 12:00", "2024-06-01 13:00"])
+    d = pd.DataFrame({"time": t, "code": "75", "solar_capacity": 1000.0, "wind_capacity": 1000.0,
+                      "shortwave_radiation": [1000.0, 0.0], "wind_speed_10m": [5.0, 40.0]})
+    out = pm._renewable_potential(d)
+    assert out["solar_estimate"].tolist() == [850.0, 0.0]
+    assert out["wind_estimate"].tolist() == [0.0, 1000.0]
+    feats = pm._prepare_features(make_data(3))
+    assert {"net_load_estimate", "wind_grad"} <= set(feats) and "wind_forecast" not in feats

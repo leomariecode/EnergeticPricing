@@ -49,7 +49,6 @@ LABELS = {
     ("LightGBM", "forecast_nocap"): "LightGBM · + gas",
     ("LightGBM", "forecast_full"): "LightGBM · + gas + capacity",
     ("LightGBM", "forecast_full_national"): "LightGBM · full, national weather",
-    ("LightGBM", "forecast_strict"): "LightGBM · full, no ENTSO-E wind/solar forecast",
     ("LightGBM", "forecast_full_l1"): "LightGBM · full, L1 loss",
     ("LightGBM", "reconstruction"): "LightGBM · + neighbour prices*",
     ("LightGBM", "forecast_full_nuke_gen"): "LightGBM · full + nuclear output D-2",
@@ -457,7 +456,7 @@ def build():
         img(FIG / "importance.png"),
         P(f"Figure 4 – Feature importance of the main model (share of split gain; département weather grouped "
           f"by variable). Yesterday's price ({100 * imp.get('price_lag_1d', 0):.0f}%) and the residual-load "
-          f"forecast ({100 * imp.get('net_load_forecast', 0):.0f}%) dominate, followed by département wind "
+          f"forecast ({100 * imp.get('net_load_estimate', 0):.0f}%) dominate, followed by département wind "
           "speed and installed capacity.", small),
     ]))
 

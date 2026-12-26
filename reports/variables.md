@@ -13,18 +13,20 @@ Le modèle principal (`LightGBM`, météo par département) prédit **le prix da
 | `price_lag_1d` | Prix à la même heure la veille (J-1) | Oui, publié à J-2 |
 | `price_lag_7d` | Prix à la même heure, 7 jours avant | Oui |
 
-### Équilibre offre / demande, prévisions ENTSO-E (4)
+### Équilibre offre / demande (4)
 
-| Variable | Signification | Connue à temps ? |
+| Variable | Signification | Source |
 |---|---|---|
-| `load_forecast` | Consommation française prévue (MW) | Oui |
-| `wind_forecast` | Production éolienne prévue (MW) | **Pas garanti** : publication jusqu'à 18 h |
-| `solar_forecast` | Production solaire prévue (MW) | **Pas garanti**, idem |
-| `net_load_forecast` | Consommation − éolien − solaire : ce que les centrales pilotables doivent fournir | Pas garanti, idem |
+| `load_forecast` | Consommation française prévue (MW) | ENTSO-E, publiée avant l'enchère |
+| `wind_estimate` | Production éolienne estimée (MW) | Notre calcul : vent local × capacité × courbe de puissance |
+| `solar_estimate` | Production solaire estimée (MW) | Notre calcul : rayonnement local × capacité |
+| `net_load_estimate` | Consommation − éolien − solaire : ce que les centrales pilotables doivent fournir | Notre calcul |
+
+Les prévisions éolien/solaire d'ENTSO-E ne sont pas utilisées : elles peuvent paraître après l'enchère de midi.
 
 ### Rampes (4)
 
-`net_load_grad`, `load_grad`, `solar_grad`, `wind_grad` : variation des quatre variables précédentes par rapport à l'heure d'avant. Elles repèrent la montée du soleil le matin et sa chute le soir. Même réserve sur la disponibilité.
+`net_load_grad`, `load_grad`, `solar_grad`, `wind_grad` : variation des quatre variables précédentes par rapport à l'heure d'avant. Elles repèrent la montée du soleil le matin et sa chute le soir.
 
 ### Capacités renouvelables installées (4)
 

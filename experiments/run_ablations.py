@@ -61,10 +61,6 @@ OUT_DIR = ROOT / "experiments" / "results"
 CONFIGS = [
     dict(name="reconstruction", neighbours=True,  gas=True,  capacity=True),
     dict(name="forecast_full",  neighbours=False, gas=True,  capacity=True),
-    # Sans les prévisions éolien/solaire ENTSO-E, dont la publication avant midi n'est
-    # pas garantie (jusqu'à 18 h) : version la plus stricte du modèle principal.
-    dict(name="forecast_strict", neighbours=False, gas=True,  capacity=True,
-         res_forecast=False),
     dict(name="forecast_nocap", neighbours=False, gas=True,  capacity=False),
     dict(name="forecast_base",  neighbours=False, gas=False, capacity=False),
     # Variantes du modèle principal : météo agrégée nationalement (5 colonnes au
@@ -103,8 +99,6 @@ def _apply_config(data: pd.DataFrame, cfg: dict) -> pd.DataFrame:
         drop += ["nuclear_gen_d2", "nuclear_gen_d2_trend"]
     if not cfg.get("nuclear_planned"):
         drop.append("nuclear_planned_unavail")
-    if not cfg.get("res_forecast", True):
-        drop += ["wind_forecast", "solar_forecast"]
     return data.drop(columns=drop, errors="ignore")
 
 

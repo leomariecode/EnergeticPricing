@@ -44,15 +44,15 @@ METEO_FEATURES = [
     "precipitation",
 ]
 
-# Prévisions ENTSO-E : conso et renouvelable prévus. Ce sont les drivers principaux
-# du prix DA (équilibre offre/demande anticipé). Optionnels : on tombe en retrait
-# avec une moyenne mobile si la prévision manque (heure récente, ou modèle entraîné
-# sur un historique antérieur à la mise en place du chargement).
-ENTSOE_FORECAST_FEATURES = [
+# Équilibre offre/demande anticipé, driver principal du prix. Seule la conso vient
+# d'ENTSO-E ; la production renouvelable est estimée par nos soins (météo x capacité
+# installée, cf. _renewable_potential) pour ne pas dépendre de prévisions officielles
+# publiées après l'enchère.
+SUPPLY_DEMAND_FEATURES = [
     "load_forecast",
-    "wind_forecast",
-    "solar_forecast",
-    "net_load_forecast",  # load - (wind + solar), proxy de la demande résiduelle
+    "wind_estimate",
+    "solar_estimate",
+    "net_load_estimate",  # load - (wind + solar), proxy de la demande résiduelle
 ]
 
 TEMPORAL_FEATURES = [
@@ -107,9 +107,9 @@ NUCLEAR_DERIVED_FEATURES = [
 ]
 
 # Features ciblées sur les prix négatifs (10h-16h, week-ends et ponts, avril-juin) :
-#   renewable_share  : (éolien + solaire prévus) / conso prévue -> excès de fatal
+#   renewable_share  : (éolien + solaire estimés) / conso prévue -> excès de fatal
 #   is_bridge        : jour de pont (entre un férié et un week-end)
-#   solar_x_offday   : solaire prévu un jour non travaillé (week-end, férié, pont)
+#   solar_x_offday   : solaire estimé un jour non travaillé (week-end, férié, pont)
 #   neg_hours_d1/_d7 : nb d'heures à prix <= 0 à J-1 / J-7 (épisodes en vagues)
 #   price_min_d1     : prix minimum de J-1 (profondeur du dernier épisode)
 # Les prix de J-1 sont publiés à J-2 midi : connus avant l'enchère de J.
@@ -142,7 +142,7 @@ SUBHOURLY_TEMPORAL_FEATURES = [
     "minute_of_day_cos",
 ]
 
-# Gradients (variations pas-à-pas) des prévisions ENTSO-E. Ce sont les *rampes*
+# Gradients (variations pas-à-pas) de l'offre et de la demande. Ce sont les *rampes*
 # (montée solaire le matin, chute le soir, rampe de conso) qui causent les pics
 # de prix, surtout au pas 15-min -> features les plus utiles pour les spikes.
 GRADIENT_FEATURES = [
@@ -168,7 +168,7 @@ SPIKE_HIGH_Q = 0.95
 
 MODEL_DIR = Path("results/models")
 # À incrémenter si l'algorithme d'entraînement change : invalide les modèles en cache.
-MODEL_VERSION = 2
+MODEL_VERSION = 3
 LGBM_TYPES = ("LightGBM", "LightGBM_hurdle")
 
 
@@ -198,7 +198,7 @@ def model_learn(
     # Une feature optionnelle n'est gardée que si elle couvre >= 60% du jeu.
     feature_cols = _meteo_cols_of(df) + _select_available(
         df,
-        ENTSOE_FORECAST_FEATURES
+        SUPPLY_DEMAND_FEATURES
         + (NEIGHBOUR_PRICE_FEATURES if use_neighbour_prices else [])
         + GAS_FEATURES + NUCLEAR_FEATURES
         + (NUCLEAR_DERIVED_FEATURES if nuclear_derived else [])
@@ -565,6 +565,18 @@ def _renewable_potential(data: pd.DataFrame) -> pd.DataFrame | None:
         d["_wind"] = d["wind_capacity"] * ws ** 3
         wp = d.groupby("time", as_index=False)["_wind"].sum()
         out = out.merge(wp.rename(columns={"_wind": "wind_potential"}), on="time", how="left")
+    # Mêmes grandeurs converties en MW, pour pouvoir les soustraire de la conso.
+    # Solaire : 1000 W/m² = puissance nominale, pertes de 15 %. Éolien : vent à 10 m
+    # porté à 100 m (loi puissance 1/7), puis courbe standard (démarrage 3 m/s,
+    # nominal 12 m/s, arrêt 25 m/s). Constantes physiques usuelles, non ajustées.
+    if "solar_potential" in out:
+        out["solar_estimate"] = 0.85 * out["solar_potential"] / 1000.0
+    if "wind_speed_10m" in d.columns:
+        hub = d["wind_speed_10m"] / 3.6 * 10 ** (1 / 7)
+        load_factor = ((hub ** 3 - 3 ** 3) / (12 ** 3 - 3 ** 3)).clip(0.0, 1.0).mask(hub >= 25, 0.0)
+        d["_wind_mw"] = d["wind_capacity"] * load_factor
+        wm = d.groupby("time", as_index=False)["_wind_mw"].sum()
+        out = out.merge(wm.rename(columns={"_wind_mw": "wind_estimate"}), on="time", how="left")
     return out
 
 
@@ -577,7 +589,7 @@ def _prepare_features(
     # 'department' garde la valeur par département (96x5 colonnes), 'national' agrège en
     # une moyenne pondérée population. Le prix et les prévisions ENTSO-E (nationaux,
     # dupliqués sur les 96 dep) sont ramenés par moyenne simple = identité.
-    available_fc = [c for c in ("load_forecast", "wind_forecast", "solar_forecast") if c in data.columns]
+    available_fc = [c for c in ("load_forecast",) if c in data.columns]
     available_nb = [c for c in NEIGHBOUR_PRICE_FEATURES if c in data.columns]
     available_gas = [c for c in GAS_FEATURES if c in data.columns]
     available_nuc = [c for c in NUCLEAR_FEATURES if c in data.columns]
@@ -626,20 +638,20 @@ def _prepare_features(
 
     # Demande résiduelle prévue = load - (wind+solar). C'est ce qui fixe la techno marginale
     # (gaz, charbon, etc.) donc l'un des prédicteurs les plus directs du prix.
-    if {"load_forecast", "wind_forecast", "solar_forecast"}.issubset(df.columns):
-        df["net_load_forecast"] = (
+    if {"load_forecast", "wind_estimate", "solar_estimate"}.issubset(df.columns):
+        df["net_load_estimate"] = (
             df["load_forecast"]
-            - df["wind_forecast"]
-            - df["solar_forecast"]
+            - df["wind_estimate"]
+            - df["solar_estimate"]
         )
 
     # Gradients pas-à-pas : la *rampe* d'une grandeur, pas son niveau. df est trié
     # par time, donc .diff() = variation sur un pas (1 h ou 15 min selon le jeu).
     grad_src = {
-        "net_load_grad": "net_load_forecast",
+        "net_load_grad": "net_load_estimate",
         "load_grad": "load_forecast",
-        "solar_grad": "solar_forecast",
-        "wind_grad": "wind_forecast",
+        "solar_grad": "solar_estimate",
+        "wind_grad": "wind_estimate",
     }
     for grad_col, src_col in grad_src.items():
         if src_col in df.columns:
@@ -665,9 +677,9 @@ def _prepare_features(
             shifted["time"] = shifted["time"] + delta
             df = df.merge(shifted, on="time", how="left")
         df["nuclear_unavail_delta_1d"] = df["nuclear_planned_unavail"] - df["_u_1d"]
-        if {"net_load_forecast", "nuclear_gen_d2"}.issubset(df.columns):
+        if {"net_load_estimate", "nuclear_gen_d2"}.issubset(df.columns):
             nuclear_avail = df["nuclear_gen_d2"] - (df["nuclear_planned_unavail"] - df["_u_2d"])
-            df["thermal_residual"] = df["net_load_forecast"] - nuclear_avail
+            df["thermal_residual"] = df["net_load_estimate"] - nuclear_avail
         df = df.drop(columns=["_u_1d", "_u_2d"])
 
     df = df.replace([np.inf, -np.inf], np.nan)
@@ -760,8 +772,8 @@ NEG_THRESHOLD = 0.0  # régime "négatif" = prix <= 0 €/MWh
 
 def _add_negative_price_features(df: pd.DataFrame) -> pd.DataFrame:
     # Cf. NEG_FEATURES. df est trié par time, une ligne par pas de temps.
-    if {"wind_forecast", "solar_forecast", "load_forecast"}.issubset(df.columns):
-        df["renewable_share"] = (df["wind_forecast"] + df["solar_forecast"]) / df["load_forecast"]
+    if {"wind_estimate", "solar_estimate", "load_forecast"}.issubset(df.columns):
+        df["renewable_share"] = (df["wind_estimate"] + df["solar_estimate"]) / df["load_forecast"]
 
     dates = df["time"].dt.normalize()
     day = pd.Series(pd.to_datetime(dates.unique()))
@@ -773,9 +785,9 @@ def _add_negative_price_features(df: pd.DataFrame) -> pd.DataFrame:
     bridge &= ~is_holiday
     df["is_bridge"] = dates.map(dict(zip(day, bridge.astype(int)))).astype(int)
 
-    if "solar_forecast" in df.columns:
+    if "solar_estimate" in df.columns:
         offday = (df["is_weekend"] == 1) | (df["is_bridge"] == 1)
-        df["solar_x_offday"] = df["solar_forecast"] * offday
+        df["solar_x_offday"] = df["solar_estimate"] * offday
 
     if "price" in df.columns:
         daily = df.groupby(dates)["price"].agg(

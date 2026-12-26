@@ -1,6 +1,6 @@
 # EnergeticPricing: forecasting French day-ahead power prices
 
-Machine-learning model that forecasts the 24 hourly prices of the French day-ahead auction (EPEX Spot FR) for day D+1, using information available before gate closure (D-1, 12:00 CET); see the caveat on ENTSO-E wind/solar forecasts under *Limitations*.
+Machine-learning model that forecasts the 24 hourly prices of the French day-ahead auction (EPEX Spot FR) for day D+1, using information available before gate closure (D-1, 12:00 CET).
 
 📄 **[Project report (PDF, 3 pages)](reports/EnergeticPricing_report.pdf)**: data, methodology, results, limitations.
 
@@ -31,7 +31,7 @@ Key takeaways:
 
 | Source | Content |
 |---|---|
-| [ENTSO-E Transparency Platform](https://transparency.entsoe.eu) | FR day-ahead price (target), day-ahead load / wind / solar forecasts, neighbour prices |
+| [ENTSO-E Transparency Platform](https://transparency.entsoe.eu) | FR day-ahead price (target), day-ahead load forecast, neighbour prices |
 | [Open-Meteo](https://open-meteo.com) | Hourly weather (ERA5 archive + forecast) for the 96 départements |
 | [ODRE national registry](https://odre.opendatasoft.com/explore/dataset/registre-national-installation-production-stockage-electricite-agrege/) | Solar and wind capacity per département with commissioning dates |
 | Yahoo Finance (`TTF=F`) | TTF gas front-month, lagged 2 days |
@@ -90,7 +90,7 @@ market.predict_from_meteo("2026-12-27")   # up to D+3; past dates return the out
 
 ## Limitations and next steps
 
-- ENTSO-E wind and solar forecasts may legally be published as late as 18:00 on D-1 (Regulation 543/2013, art. 14) and are then revised, so their availability at noon is not guaranteed. The `forecast_strict` ablation measures the model without them.
+- ENTSO-E wind and solar forecasts are deliberately not used: they may legally be published as late as 18:00 on D-1 (Regulation 543/2013, art. 14), after the auction. Wind and solar output is estimated from weather × installed capacity instead.
 - Historical weather is reanalysis (ERA5), not the D-1 forecast. Next step: train on archived forecast runs.
 - The ENTSO-E API serves only the *last* revision of each REMIT unavailability message, and the archive was republished in Oct. 2025. An as-of-D-1 view of nuclear outages, including forced outages, needs a source with the full revision history. Hydro reservoir levels, interconnection capacities and CO2 price are not included yet.
 - The model only produces point forecasts. Next steps: quantile models (quantile LightGBM) scored with pinball loss, then a P&L backtest (battery arbitrage, DA vs intraday).
