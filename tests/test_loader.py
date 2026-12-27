@@ -127,3 +127,21 @@ def test_generation_handles_changing_monthly_format(monkeypatch):
     g = loader._query_generation("B18", "2024-01-15", "2024-04-10")
     assert (g == 5.0).all() and g.index.is_unique
     assert g.index.to_series().diff().dropna().eq(pd.Timedelta(hours=1)).all()
+
+
+@pytest.mark.parametrize("status, calls", [(400, 4), (401, 1), (503, 8)])
+def test_entsoe_retries_spurious_errors_only(monkeypatch, status, calls):
+    seen = []
+
+    class Client:
+        def query(self):
+            seen.append(1)
+            r = loader.requests.Response()
+            r.status_code = status
+            raise loader.requests.HTTPError(response=r)
+
+    monkeypatch.setattr(loader, "_entsoe_client", Client)
+    monkeypatch.setattr(loader.time, "sleep", lambda s: None)
+    with pytest.raises(loader.requests.HTTPError):
+        loader._entsoe_query("query")
+    assert len(seen) == calls

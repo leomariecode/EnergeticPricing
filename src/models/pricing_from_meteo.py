@@ -181,6 +181,7 @@ def model_learn(
     neg_features: bool = False,
     nuclear_derived: bool = True,
     objective: str | None = None,
+    renewables: pd.DataFrame | None = None,
 ):
     """Valide (rolling-origin) puis entraîne un modèle ; renvoie un bundle (dict).
 
@@ -189,8 +190,17 @@ def model_learn(
     neg_features : ajoute NEG_FEATURES (hors du modèle principal).
     nuclear_derived : ajoute NUCLEAR_DERIVED_FEATURES si le nucléaire est chargé.
     objective : perte LightGBM (L2 par défaut).
+    renewables : production estimée par le modèle 1, HORS ÉCHANTILLON (cf.
+        renewables.walk_forward_renewables). Sinon, estimation par formule.
     """
-    df = _prepare_features(data, drop_missing_price=True, meteo_mode=meteo_mode)
+    df = _prepare_features(data, drop_missing_price=True, meteo_mode=meteo_mode,
+                           renewables=renewables)
+    capacity = CAPACITY_FEATURES
+    if renewables is not None:
+        # Période d'amorçage du modèle 1 : pas d'estimation, donc pas d'apprentissage.
+        df = df[df["wind_estimate"].notna() & df["solar_estimate"].notna()].reset_index(drop=True)
+        # Les potentiels (formule) font double emploi avec le modèle 1.
+        capacity = [c for c in CAPACITY_FEATURES if not c.endswith("_potential")]
     if df.empty:
         raise ValueError("Aucune heure avec prix réel : impossible d'entraîner.")
     freq_tag = _infer_freq_tag(df["time"])
@@ -202,7 +212,7 @@ def model_learn(
         + (NEIGHBOUR_PRICE_FEATURES if use_neighbour_prices else [])
         + GAS_FEATURES + NUCLEAR_FEATURES
         + (NUCLEAR_DERIVED_FEATURES if nuclear_derived else [])
-        + CAPACITY_FEATURES + GRADIENT_FEATURES + LAG_FEATURES
+        + capacity + GRADIENT_FEATURES + LAG_FEATURES
         + (NEG_FEATURES if neg_features else [])
         + TEMPORAL_FEATURES + SUBHOURLY_TEMPORAL_FEATURES,
     )
@@ -262,6 +272,7 @@ def model_learn(
         "model_type": model_type,
         "feature_cols": feature_cols,
         "meteo_mode": meteo_mode,
+        "ml_renewables": renewables is not None,
         "start": df["time"].min().strftime("%Y%m%d"),
         "end": df["time"].max().strftime("%Y%m%d"),
         "freq": freq_tag,
@@ -456,27 +467,29 @@ def model_score(bundle: dict) -> dict:
     return bundle["scores"]
 
 
-def _prepare_for_predict(model_bundle: dict, data: pd.DataFrame):
+def _prepare_for_predict(model_bundle: dict, data: pd.DataFrame, renewables=None):
     # (times, X) au format attendu par le bundle ; feature absente -> NaN.
-    df = _prepare_features(data, meteo_mode=model_bundle["meteo_mode"])
+    if model_bundle.get("ml_renewables", False) != (renewables is not None):
+        raise ValueError("Production estimée : même source exigée à l'entraînement et en prévision.")
+    df = _prepare_features(data, meteo_mode=model_bundle["meteo_mode"], renewables=renewables)
     X = _build_feature_matrix(df.reindex(columns=model_bundle["feature_cols"]),
                               model_bundle["feature_cols"])
     return pd.DatetimeIndex(df["time"], name="time"), X
 
 
-def predict_price_from_data(model_bundle: dict, data: pd.DataFrame) -> pd.Series:
+def predict_price_from_data(model_bundle: dict, data: pd.DataFrame, renewables=None) -> pd.Series:
     # Prédit à partir de données au format load_data. Il faut fournir au moins les
     # 7 jours précédant la période voulue, sinon les lags de prix sont manquants.
-    times, X = _prepare_for_predict(model_bundle, data)
+    times, X = _prepare_for_predict(model_bundle, data, renewables)
     return pd.Series(model_bundle["model"].predict(X), index=times, name="predicted_price")
 
 
-def predict_spike_proba(model_bundle: dict, data: pd.DataFrame) -> pd.Series:
+def predict_spike_proba(model_bundle: dict, data: pd.DataFrame, renewables=None) -> pd.Series:
     # Probabilité qu'un pas de temps soit un pic (prix extrême). Série vide si le
     # bundle n'a pas de classifieur.
     if model_bundle.get("spike_model") is None:
         return pd.Series(dtype=float, name="spike_proba")
-    times, X = _prepare_for_predict(model_bundle, data)
+    times, X = _prepare_for_predict(model_bundle, data, renewables)
     return pd.Series(model_bundle["spike_model"].predict_proba(X)[:, 1], index=times,
                      name="spike_proba")
 

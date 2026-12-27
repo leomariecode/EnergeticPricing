@@ -41,7 +41,7 @@ def renewable_inputs(meteo: pd.DataFrame) -> pd.DataFrame:
 
     # Vent des heures voisines : lisse les erreurs de calage horaire des fronts.
     out["wind_v_prev"], out["wind_v_next"] = out["wind_v"].shift(1), out["wind_v"].shift(-1)
-    out["hour"], out["day_of_year"] = out.index.hour, out.index.dayofyear
+    out["hour"], out["day_of_year"] = out.index.hour, out.index.day_of_year
     return out
 
 
@@ -91,3 +91,10 @@ def walk_forward_renewables(inputs: pd.DataFrame, actual: pd.DataFrame,
         block = inputs[(inputs.index >= m0) & (inputs.index < m1)]
         parts.append(predict_renewables(fit_renewables(inputs[train], actual), block))
     return pd.concat(parts)
+
+
+def to_quarter_hours(estimates: pd.DataFrame) -> pd.DataFrame:
+    """Estimations horaires -> pas de 15 min, par interpolation linéaire (dans l'heure seulement)."""
+    idx = pd.date_range(estimates.index.min(), estimates.index.max() + pd.Timedelta(minutes=45),
+                        freq="15min")
+    return estimates.reindex(idx).interpolate("linear", limit=3)

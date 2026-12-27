@@ -35,11 +35,8 @@ EST = ["wind_estimate", "solar_estimate", "net_load_estimate", "net_load_grad", 
 
 
 def weather(kind: str) -> pd.DataFrame:
-    obs = loader.load_meteo_all(START, END)
-    if kind == "forecast":
-        fc = loader.load_meteo_all(loader.METEO_FC_START, END, source="forecast")
-        obs = pd.concat([obs[obs["time"] < loader.METEO_FC_START], fc], ignore_index=True)
-    return loader._attach_installed_capacity(obs)
+    load = {"observed": loader.load_meteo_all, "forecast": loader.load_meteo_known}[kind]
+    return loader._attach_installed_capacity(load(START, END))
 
 
 def price_table(meteo: pd.DataFrame, estimates: pd.DataFrame | None) -> pd.DataFrame:

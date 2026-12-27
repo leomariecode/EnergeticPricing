@@ -59,24 +59,41 @@ def test_imputer_ignores_test_set():
     assert m.named_steps["imputer"].statistics_[0] == 2.0
 
 
-def test_market_past_and_multi_day_forecast(monkeypatch):
+@pytest.mark.parametrize("freq", ["1h", "15min"])
+def test_market_past_and_multi_day_forecast(freq):
     today = pd.Timestamp.now().normalize()
-    data = make_data(100, start=str((today - pd.Timedelta(days=97)).date()))
+    data = make_data(200, start=str((today - pd.Timedelta(days=197)).date())).assign(region="11")
+    hourly = data.drop_duplicates("time").set_index("time")
+    actual = pd.DataFrame({"solar_actual": 10 * hourly["shortwave_radiation"] / 10,
+                           "wind_actual": 5 * hourly["wind_speed_10m"] / 10})
+    if freq == "15min":
+        data = pd.concat([data.assign(time=data["time"] + pd.Timedelta(minutes=m)) for m in (0, 15, 30, 45)],
+                         ignore_index=True)
     known = today  # prix connus jusqu'à aujourd'hui inclus
     data.loc[data["time"] >= known + pd.Timedelta(days=1), "price"] = np.nan
-    mk = EnergyMarket(start=str(data["time"].min().date()), end=str(known.date()))
+    mk = EnergyMarket(start=str(data["time"].min().date()), end=str(known.date()), freq=freq)
     mk.data = data[data["time"] < known + pd.Timedelta(days=1)].copy()
     mk._load = lambda s, e: data[(data["time"] >= s) & (data["time"] < pd.Timestamp(e) + pd.Timedelta(days=1))]
+    # La production n'est connue que jusqu'à la veille : le modèle doit s'en passer après.
+    mk._load_actual_output = lambda s, e: actual[actual.index < today]
     mk.learn("LightGBM")
+    assert mk.model["ml_renewables"] and "wind_potential" not in mk.model["feature_cols"]
+    # Pas d'apprentissage pendant l'amorçage du modèle 1.
+    assert mk.model["start"] >= f"{data['time'].min() + pd.Timedelta(days=90):%Y%m%d}"
+    n = 24 if freq == "1h" else 96
 
     past, real = mk.predict_from_meteo(today - pd.Timedelta(days=5))
     oof = mk.model["oof_pred"].set_index("time")["y_pred"]
-    assert np.allclose(past, oof.loc[past.index]) and len(real) == 24
+    assert np.allclose(past, oof.loc[past.index]) and len(real) == n
     with pytest.raises(ValueError, match="hors échantillon"):
         mk.predict_from_meteo(data["time"].min())
 
     future, real = mk.predict_from_meteo(today + pd.Timedelta(days=2))
-    assert len(future) == 24 and future.notna().all() and real is None
+    assert len(future) == n and future.notna().all() and real is None
+    assert mk.renewables.index.is_unique and mk.renewables.notna().all().all()
+    assert mk.renewables.index.max() == mk.data["time"].max()
+    with pytest.raises(ValueError, match="même source"):
+        pm.predict_price_from_data(mk.model, mk.data)
 
 
 def test_renewables_are_estimated_from_weather_only():

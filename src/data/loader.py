@@ -65,7 +65,9 @@ def _entsoe_query(method: str, *args, attempts: int = 8, **kwargs):
             return None
         except requests.RequestException as exc:
             status = exc.response.status_code if exc.response is not None else None
-            if (status is not None and status < 500 and status != 429) or i == attempts:
+            # 400 : l'API en renvoie à tort pendant ses pannes, on insiste un peu.
+            fatal = status is not None and status < 500 and status not in (400, 429)
+            if fatal or i == attempts or (status == 400 and i >= 4):
                 raise
             wait = min(30 * i, 180)
             print(f"[entsoe] {type(exc).__name__} — essai {i}/{attempts}, attente {wait}s", flush=True)
@@ -90,11 +92,13 @@ def _clip_days(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
 
 def load_data(
     start: str, end: str, freq: str = "1h",
-    nuclear: bool = False, neighbours: bool = False,
+    nuclear: bool = False, neighbours: bool = False, meteo: str = "observed",
 ) -> pd.DataFrame:
     # Une ligne par (heure, département) ; les séries nationales sont répétées.
     # start / end : "YYYY-MM-DD" inclus. freq : "1h" ou "15min" (météo interpolée).
     # nuclear / neighbours : blocs optionnels, absents du modèle principal.
+    # meteo : "observed" (réalisée) ou "forecast" (connue avant l'enchère, cf.
+    # load_meteo_known) ; seule la seconde donne des scores honnêtes.
     if freq not in SUPPORTED_FREQS:
         raise ValueError(f"freq doit être dans {SUPPORTED_FREQS}, reçu '{freq}'")
     print(f"[load_data] {start} -> {end} (freq={freq})")
@@ -109,7 +113,8 @@ def load_data(
     if nuclear:
         national.append(load_nuclear_features(start, end, freq))
 
-    df = _attach_installed_capacity(load_meteo_all(start, end))
+    load_meteo = {"observed": load_meteo_all, "forecast": load_meteo_known}[meteo]
+    df = _attach_installed_capacity(load_meteo(start, end))
     if freq == "15min":
         df = _upsample_meteo_to_15min(df)
 
@@ -142,6 +147,19 @@ def load_meteo_all(start: str, end: str, source: str = "observed") -> pd.DataFra
         parts.append(d.assign(code=code, population=pop[code], region=region[code]))
         if i % 16 == 0:
             print(f"[meteo] {i}/{len(DEP_CODES)} départements")
+    return pd.concat(parts, ignore_index=True)
+
+
+def load_meteo_known(start: str, end: str) -> pd.DataFrame:
+    # Météo prévue 48 h avant, complétée par l'observée avant METEO_FC_START (pas
+    # d'archive de prévisions). Même source à l'entraînement, au backtest et en direct.
+    parts = []
+    if pd.Timestamp(start) < pd.Timestamp(METEO_FC_START):
+        last_obs = min(pd.Timestamp(end), pd.Timestamp(METEO_FC_START) - pd.Timedelta(days=1))
+        parts.append(load_meteo_all(start, f"{last_obs:%Y-%m-%d}"))
+    if pd.Timestamp(end) >= pd.Timestamp(METEO_FC_START):
+        first_fc = max(pd.Timestamp(start), pd.Timestamp(METEO_FC_START))
+        parts.append(load_meteo_all(f"{first_fc:%Y-%m-%d}", end, source="forecast"))
     return pd.concat(parts, ignore_index=True)
 
 
@@ -178,6 +196,9 @@ def _finalize_meteo(df: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
 
 # Archive des prévisions passées d'Open-Meteo : complète à partir de février 2024.
 METEO_FC_START = "2024-02-01"
+# Les jours récents et à venir viennent de l'API courante, qui sert les mêmes prévisions :
+# l'archive a un quota journalier vite épuisé, qui bloquerait la prévision de demain.
+METEO_FC_RECENT_DAYS = 30
 
 
 def load_meteo_forecast_dep(code: str, lat: float, lon: float, start: str, end: str) -> pd.DataFrame:
@@ -185,11 +206,18 @@ def load_meteo_forecast_dep(code: str, lat: float, lon: float, start: str, end: 
     # de J-2 au soir : connue avant l'enchère de J-1 midi. (La prévision à 24 h ne le
     # serait que pour les premières heures de J.)
     def fetch(s, e):
-        df = _fetch_meteo("https://previous-runs-api.open-meteo.com/v1/forecast", lat, lon,
-                          pd.Timestamp(s) - pd.Timedelta(days=1),
-                          pd.Timestamp(e) + pd.Timedelta(days=1), suffix="_previous_day2")
+        lo, hi = pd.Timestamp(s) - pd.Timedelta(days=1), pd.Timestamp(e) + pd.Timedelta(days=1)
+        cutoff = pd.Timestamp.now().normalize() - pd.Timedelta(days=METEO_FC_RECENT_DAYS)
+        chunks = []
+        if lo <= cutoff:
+            chunks.append(_fetch_meteo("https://previous-runs-api.open-meteo.com/v1/forecast",
+                                       lat, lon, lo, min(hi, cutoff), suffix="_previous_day2"))
+        if hi > cutoff:
+            chunks.append(_fetch_meteo("https://api.open-meteo.com/v1/forecast", lat, lon,
+                                       max(lo, cutoff + pd.Timedelta(days=1)), hi,
+                                       suffix="_previous_day2"))
         print(f"[meteo prévue] dep {code} : {s} -> {e} téléchargé")
-        return _finalize_meteo(df, s, e)
+        return _finalize_meteo(pd.concat(chunks), s, e)
 
     return cached_series(CACHE_DIR / "meteo_forecast", f"dep_{code}", start, end, fetch,
                          settle_days=3, ttl=METEO_TTL)
@@ -230,7 +258,7 @@ def _upsample_meteo_to_15min(df: pd.DataFrame) -> pd.DataFrame:
         idx = pd.date_range(g.index.min(), g.index.max() + pd.Timedelta(minutes=45), freq="15min")
         g = g.reindex(idx)
         g[METEO_VARS] = g[METEO_VARS].astype(float).interpolate("linear", limit=4)
-        static = [c for c in ("population", "solar_capacity", "wind_capacity") if c in g]
+        static = [c for c in ("population", "region", "solar_capacity", "wind_capacity") if c in g]
         g[static] = g[static].ffill()
         g["code"] = code
         parts.append(g.rename_axis("time").reset_index())

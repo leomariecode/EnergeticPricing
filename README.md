@@ -41,8 +41,9 @@ Reproduce with `python experiments/run_two_stage.py`. The [PDF report](reports/E
 ## Methodology
 
 - **No look-ahead.** Every feature is aligned with what is known at D-1 noon: price lags D-1/D-7, gas settlement D-2, day-ahead forecasts only.
-- **Features from market structure.** Residual load (load − wind − solar) and its ramps, renewable potential = Σ capacity × radiation or wind speed³, département-level weather (480 columns), calendar and holidays.
-- **Validation.** `TimeSeriesSplit` with 5 expanding folds. LightGBM picks its number of trees by early stopping on the tail of the *training* window, then is refitted on the whole window. Naive benchmarks are scored on the same folds.
+- **Features from market structure.** Residual load (load − wind − solar) and its ramps, wind and solar output estimated by a first model, département-level weather (480 columns), calendar and holidays.
+- **Same weather everywhere.** `EnergyMarket` trains and predicts on forecasts issued 48 h ahead, as in the backtest.
+- **Validation.** `EnergyMarket.learn` uses `TimeSeriesSplit` with 5 expanding folds. LightGBM picks its number of trees by early stopping on the tail of the *training* window, then is refitted on the whole window. Naive benchmarks are scored on the same folds.
 - **Models.** Ridge (linear baseline) and LightGBM, plus an auxiliary spike classifier.
 
 ## Project structure
@@ -92,9 +93,10 @@ market.predict_from_meteo("2026-12-27")   # up to D+3; past dates return the out
 
 ## Limitations and next steps
 
-- ENTSO-E wind and solar forecasts are deliberately not used: they may legally be published as late as 18:00 on D-1 (Regulation 543/2013, art. 14), after the auction. Wind and solar output is estimated from weather × installed capacity instead.
+- ENTSO-E wind and solar forecasts are deliberately not used: they may legally be published as late as 18:00 on D-1 (Regulation 543/2013, art. 14), after the auction. Wind and solar output is estimated by our own model from weather and installed capacity instead.
 - Archived weather forecasts only start in February 2024; earlier training data uses observed weather (ERA5).
 - The ENTSO-E API serves only the *last* revision of each REMIT unavailability message, and the archive was republished in Oct. 2025. An as-of-D-1 view of nuclear outages, including forced outages, needs a source with the full revision history. Hydro reservoir levels, interconnection capacities and CO2 price are not included yet.
+- Beyond D+1 the ENTSO-E load forecast is not published yet and missing prices are replaced by their own forecasts: treat D+2 and D+3 as indicative.
 - The model only produces point forecasts. Next steps: quantile models (quantile LightGBM) scored with pinball loss, then a P&L backtest (battery arbitrage, DA vs intraday).
 
 ---

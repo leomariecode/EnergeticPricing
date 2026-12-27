@@ -3,12 +3,20 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
-from src.data.loader import load_data
+from src.data.loader import load_data, load_renewable_generation
 from src.models.pricing_from_meteo import (
     model_learn,
     model_score,
     predict_price_from_data,
     predict_spike_proba,
+)
+from src.models.renewables import (
+    EMBARGO,
+    fit_renewables,
+    predict_renewables,
+    renewable_inputs,
+    to_quarter_hours,
+    walk_forward_renewables,
 )
 
 
@@ -19,6 +27,7 @@ _SUPPORTED_METEO_MODES = ("department", "national")
 # de forecast, ENTSO-E ne publie le day-ahead que J+1, et la qualité de la prévision
 # météo se dégrade vite -> 3 jours est un compromis raisonnable.
 MAX_FORWARD_DAYS = 3
+MIN_HISTORY_DAYS = 180  # le modèle de production s'amorce sur 90 jours
 
 
 class EnergyMarket:
@@ -50,6 +59,8 @@ class EnergyMarket:
         self.data = None
         self.model = None
         self.model_type = None
+        self.renewable_models = None  # modèle 1, entraîné sur tout l'historique
+        self.renewables = None        # production estimée (MW), une ligne par pas de temps
         self.start = start
         self.end = end
         self.freq = freq
@@ -63,21 +74,54 @@ class EnergyMarket:
             f"freq={self.freq}, meteo_mode={self.meteo_mode}"
         )
         self.data = self._load(self.start, self.end)
+        self.model = self.renewables = self.renewable_models = None  # à réapprendre
         print(f"[EnergyMarket.initialize] Données chargées : {len(self.data)} lignes")
 
     def _load(self, start, end):
         return load_data(
             start, end, freq=self.freq, nuclear=self.nuclear, neighbours=self.neighbours,
+            meteo="forecast",  # météo prévue : la même qu'en conditions réelles
         )
+
+    def _load_actual_output(self, start, end):
+        return load_renewable_generation(start, end).set_index("time")
+
+    def _output_inputs(self, since=None) -> pd.DataFrame:
+        # Entrées du modèle 1. Toujours à l'heure : la production réalisée est horaire.
+        d = self.data if since is None else self.data[self.data["time"] >= since]
+        return renewable_inputs(d[d["time"].dt.minute == 0])
+
+    def _to_freq(self, estimates: pd.DataFrame) -> pd.DataFrame:
+        return to_quarter_hours(estimates) if self.freq == "15min" else estimates
+
+    def _learn_output(self):
+        # Modèle 1 : météo + capacités -> production solaire et éolienne. Le modèle de
+        # prix apprend sur des estimations hors échantillon, comme il en recevra en réel.
+        inputs = self._output_inputs()
+        first, last = inputs.index.min(), inputs.index.max()
+        if (last - first).days < MIN_HISTORY_DAYS:
+            raise ValueError(f"Il faut au moins {MIN_HISTORY_DAYS} jours d'historique : avancer start.")
+        print("[EnergyMarket.learn] Modèle 1 : production solaire et éolienne")
+        actual = self._load_actual_output(f"{first:%Y-%m-%d}", f"{last:%Y-%m-%d}")
+        est = walk_forward_renewables(inputs, actual)
+        self.renewable_models = fit_renewables(inputs[inputs.index <= last - EMBARGO], actual)
+        for kind, label in (("solar", "solaire"), ("wind", "éolien")):
+            j = est[[f"{kind}_estimate"]].join(actual[f"{kind}_actual"]).dropna()
+            err = (j.iloc[:, 0] - j.iloc[:, 1]).abs().mean() / j.iloc[:, 1].mean()
+            print(f"  - {label} : erreur hors échantillon {err:.1%} de la production moyenne")
+        self.renewables = self._to_freq(est)
 
     def learn(self, model_type, use_neighbour_prices: bool = False, neg_features: bool = False):
         if use_neighbour_prices and not self.neighbours:
             raise ValueError("use_neighbour_prices=True requiert EnergyMarket(neighbours=True).")
-        print(f"[EnergyMarket.learn] Apprentissage modèle {model_type} (météo {self.meteo_mode})")
+        if self.renewables is None:
+            self._learn_output()
+        print(f"[EnergyMarket.learn] Modèle 2 : prix, {model_type} (météo {self.meteo_mode})")
         self.model_type = model_type
         self.model = model_learn(
             self.data, model_type, meteo_mode=self.meteo_mode,
             use_neighbour_prices=use_neighbour_prices, neg_features=neg_features,
+            renewables=self.renewables,
         )
         print("[EnergyMarket.learn] Modèle prêt")
         # Récap visuel : dernier jour, dernier mois, dernière année, sur les
@@ -105,19 +149,32 @@ class EnergyMarket:
             .sort_values(["time", "code"])
             .reset_index(drop=True)
         )
+        # Production estimée des jours ajoutés. Un jour de marge avant, car le modèle 1
+        # regarde aussi le vent des heures voisines.
+        since = pd.Timestamp(extra_start)
+        est = predict_renewables(self.renewable_models,
+                                 self._output_inputs(since - pd.Timedelta(days=1)))
+        self.renewables = pd.concat([
+            self.renewables[self.renewables.index < since],
+            self._to_freq(est[est.index >= since]),
+        ])
 
     def _forecast_day(self, date_ts: pd.Timestamp):
         # Prévision "live" d'un jour. Si le prix de la veille n'est pas encore connu
         # (J+2, J+3), on prédit jour par jour en réinjectant la prévision comme lag.
         ctx = self.data[(self.data["time"] >= date_ts - pd.Timedelta(days=15))
                         & (self.data["time"] < date_ts + pd.Timedelta(days=1))].copy()
+        missing = ctx.loc[ctx["load_forecast"].isna() & (ctx["time"] >= date_ts), "time"].nunique()
+        if missing:
+            print(f"[EnergyMarket] ATTENTION : consommation prévue pas encore publiée ({missing} "
+                  f"créneaux le {date_ts.date()}). Prévision très incertaine.")
         day = min(date_ts, self._last_priced_day() + pd.Timedelta(days=1))
         while True:
             upto = ctx[ctx["time"] < day + pd.Timedelta(days=1)]
-            pred = predict_price_from_data(self.model, upto)
+            pred = predict_price_from_data(self.model, upto, self.renewables)
             pred = pred[pred.index.normalize() == day]
             if day == date_ts:
-                proba = predict_spike_proba(self.model, upto)
+                proba = predict_spike_proba(self.model, upto, self.renewables)
                 return pred, proba[proba.index.normalize() == day]
             print(f"[EnergyMarket] Prix du {day.date()} inconnu : remplacé par sa prévision")
             ctx["price"] = ctx["price"].fillna(ctx["time"].map(pred))
@@ -230,9 +287,8 @@ class EnergyMarket:
         # heure par heure : aucune heure n'est moyennée ni interpolée.
         # On accepte une date jusqu'à MAX_FORWARD_DAYS après aujourd'hui : si
         # elle est au-delà du dataset déjà chargé, on étend self.data à la volée
-        # (Open-Meteo forecast pour la météo, ENTSO-E publiera les forecasts
-        # load/wind/solar pour les jours à venir ; le prix réel restera NaN
-        # tant qu'il n'est pas publié, c'est attendu).
+        # (météo prévue, consommation prévue par ENTSO-E, production estimée par le
+        # modèle 1). Le prix réel reste NaN tant qu'il n'est pas publié.
         print(f"[EnergyMarket.predict_from_meteo] date={date}")
         if self.data is None:
             raise RuntimeError("self.data est None : appeler initialize() d'abord.")
