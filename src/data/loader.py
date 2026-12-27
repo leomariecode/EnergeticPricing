@@ -8,6 +8,7 @@ import shutil
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 from dotenv import load_dotenv
@@ -624,6 +625,54 @@ def load_installed_capacity() -> pd.DataFrame:
     return events[["code", "date", "solar_capacity", "wind_capacity"]]
 
 
+OFFICIAL_CAPACITY_URL = (
+    "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/"
+    "parc-regional-annuel-prod-eolien-solaire/exports/json"
+)
+
+
+def load_official_capacity() -> pd.DataFrame:
+    # Parc officiel RTE par région au 31 décembre ('annee, region, solar_capacity,
+    # wind_capacity', MW). Mis en cache ; rafraîchi une fois par mois.
+    path = CACHE_DIR / "official_capacity.parquet"
+    fresh = path.exists() and time.time() - path.stat().st_mtime < 30 * 86400
+    if not fresh:
+        try:
+            r = requests.get(OFFICIAL_CAPACITY_URL, timeout=60)
+            r.raise_for_status()
+            d = pd.DataFrame(r.json()).rename(columns={
+                "code_insee_region": "code_region", "parc_installe_solaire": "solar_capacity",
+                "parc_installe_eolien": "wind_capacity"})
+            d = d[["annee", "code_region", "solar_capacity", "wind_capacity"]]
+            d = d.rename(columns={"code_region": "region"})
+            d["annee"], d["region"] = d["annee"].astype(int), d["region"].astype(str)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            d.to_parquet(path, index=False)
+        except requests.RequestException as exc:
+            if not path.exists():
+                raise RuntimeError("Parc officiel RTE (ODRE) indisponible : réessayer plus tard.") from exc
+            print(f"[capacité] ODRE indisponible ({type(exc).__name__}) : dernière version en cache")
+    return pd.read_parquet(path)
+
+
+def _capacity_correction(cap: pd.DataFrame, region: pd.Series, official: pd.DataFrame) -> pd.DataFrame:
+    # Facteur 'parc officiel / registre' par région, à chaque 1er janvier. Le registre
+    # date toutes les toitures < 36 kW d'une commune de la première d'entre elles : il
+    # surestime le solaire de 90 % début 2015 (2 % début 2026).
+    dates = pd.to_datetime(official["annee"].add(1).astype(str) + "-01-01").unique()
+    kinds = ["solar_capacity", "wind_capacity"]
+    c = cap.assign(region=cap["code"].map(region))
+    rows = []
+    for d in sorted(dates):
+        last = c[c["date"] < d].groupby("code")[kinds + ["region"]].last()
+        rows.append(last.groupby("region")[kinds].sum().assign(time=d))
+    reg = pd.concat(rows).reset_index().set_index(["region", "time"])
+    off = official.assign(time=pd.to_datetime(official["annee"].add(1).astype(str) + "-01-01"))
+    off = off.set_index(["region", "time"])[kinds]
+    f = (off / reg.where(reg > 0)).dropna(how="all")
+    return f.replace(float("inf"), float("nan")).reset_index()
+
+
 def _attach_installed_capacity(df_meteo: pd.DataFrame) -> pd.DataFrame:
     # Ajoute à df_meteo (lignes (time, code)) les colonnes 'solar_capacity' et
     # 'wind_capacity' = capacité installée du département à cette date, via un
@@ -644,4 +693,21 @@ def _attach_installed_capacity(df_meteo: pd.DataFrame) -> pd.DataFrame:
     # Avant la 1re mise en service connue d'un département -> capacité nulle.
     merged["solar_capacity"] = merged["solar_capacity"].fillna(0.0)
     merged["wind_capacity"] = merged["wind_capacity"].fillna(0.0)
-    return merged.drop(columns=["date"])
+    merged = merged.drop(columns=["date"])
+    if "region" not in merged:
+        return merged
+
+    # Registre (détail par département et par jour) calé sur le parc officiel (niveau) :
+    # facteur interpolé entre deux 1ers janvier, constant au-delà du dernier connu.
+    region = merged.drop_duplicates("code").set_index("code")["region"]
+    factors = _capacity_correction(cap, region, load_official_capacity())
+    days = merged["time"].dt.normalize()
+    x = days.to_numpy("datetime64[ns]").astype("int64")
+    for reg, f in factors.groupby("region"):
+        rows = (merged["region"] == reg).to_numpy()
+        for kind in ("solar_capacity", "wind_capacity"):
+            k = f.dropna(subset=[kind]).sort_values("time")
+            if len(k):
+                xp = k["time"].to_numpy("datetime64[ns]").astype("int64")
+                merged.loc[rows, kind] *= np.interp(x[rows], xp, k[kind])
+    return merged

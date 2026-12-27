@@ -17,6 +17,7 @@ python-dotenv==1.2.5
 
 # Modèles
 lightgbm==4.7.0
+xgboost==3.5.0  # comparatifs (experiments) seulement
 joblib==1.6.0
 
 # Figures, rapport, notebook, tests

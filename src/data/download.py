@@ -43,6 +43,7 @@ def main() -> int:
 
     steps = {
         "registre des installations": download_registry,
+        "parc officiel": loader.load_official_capacity,
         "gaz TTF": lambda: loader.load_gas_price(a.start, a.end, a.freq),
         "prix FR": lambda: loader.load_entsoe_data(a.start, a.end, a.freq),
         "prévisions ENTSO-E": lambda: loader.load_entsoe_forecasts(a.start, a.end, a.freq),

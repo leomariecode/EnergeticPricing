@@ -145,3 +145,18 @@ def test_entsoe_retries_spurious_errors_only(monkeypatch, status, calls):
     with pytest.raises(loader.requests.HTTPError):
         loader._entsoe_query("query")
     assert len(seen) == calls
+
+
+def test_capacity_is_scaled_to_the_official_level(monkeypatch):
+    cap = pd.DataFrame({"code": ["05", "05", "06"], "date": pd.to_datetime(["2010-01-01", "2024-07-01", "2010-01-01"]),
+                        "solar_capacity": [100.0, 200.0, 100.0], "wind_capacity": [10.0, 10.0, 0.0]})
+    official = pd.DataFrame({"annee": [2022, 2023], "region": "93",
+                             "solar_capacity": [100.0, 150.0], "wind_capacity": [10.0, 10.0]})
+    monkeypatch.setattr(loader, "load_installed_capacity", lambda: cap)
+    monkeypatch.setattr(loader, "load_official_capacity", lambda: official)
+    t = pd.to_datetime(["2023-01-01", "2023-07-02", "2024-01-01", "2024-12-01"])
+    m = pd.concat([pd.DataFrame({"time": t, "code": c, "region": "93"}) for c in ("05", "06")])
+    out = loader._attach_installed_capacity(m)
+    total = out.groupby("time")["solar_capacity"].sum()
+    assert total.iloc[0] == 100 and abs(total.iloc[1] - 125) < 0.5 and total.iloc[2] == 150
+    assert total.iloc[3] == 300 * 0.75  # au-delà du dernier niveau officiel : facteur constant

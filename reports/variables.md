@@ -37,7 +37,7 @@ Les prévisions éolien/solaire d'ENTSO-E ne sont pas utilisées : elles peuvent
 | `solar_capacity_total` | Puissance solaire installée en France à cette date (MW) |
 | `wind_capacity_total` | Puissance éolienne installée à cette date (MW) |
 
-Source : registre national ODRE, avec la date de mise en service de chaque installation.
+Source : registre national ODRE (détail par département et par jour), calé sur le parc officiel RTE par région. Seul, le registre surestimait le solaire de 90 % début 2015, car il regroupe les petites toitures à la date de la première.
 
 ### Gaz (1)
 

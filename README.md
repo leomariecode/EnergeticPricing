@@ -22,6 +22,7 @@ Walk-forward backtest, Jul 2024 – Dec 2026, hourly. Both models are retrained 
 | Wind | 22.0% | 0.93 |
 
 - The gain of the two-stage model over the single-stage one is small but significant: 0.56 EUR/MWh (95% interval 0.24–0.88, weekly bootstrap).
+- These scores predate the December 27 capacity fix (see Data) and will be recomputed.
 - Errors grew sharply in H2 2026 (MAE 29.6), as did those of the naive benchmark (37.1).
 - Hours at or below 0 EUR (7.4% of the test) are still over-forecast by 6.4 EUR/MWh on average.
 
@@ -34,6 +35,7 @@ Reproduce with `python experiments/run_two_stage.py`. The [PDF report](reports/E
 | [ENTSO-E Transparency Platform](https://transparency.entsoe.eu) | FR day-ahead price (target), day-ahead load forecast, neighbour prices |
 | [Open-Meteo](https://open-meteo.com) | Hourly weather (ERA5 archive + forecast) for the 96 départements |
 | [ODRE national registry](https://odre.opendatasoft.com/explore/dataset/registre-national-installation-production-stockage-electricite-agrege/) | Solar and wind capacity per département with commissioning dates |
+| [RTE installed capacity](https://odre.opendatasoft.com/explore/dataset/parc-regional-annuel-prod-eolien-solaire/) | Official yearly level per region. The registry is scaled to it: it backdates small rooftop solar and overstated 2015 solar capacity by about 90% |
 | Yahoo Finance (`TTF=F`) | TTF gas front-month, lagged 2 days |
 | ENTSO-E (nuclear) | Actual nuclear output (D-2) and planned unavailability messages (tested, not retained) |
 | INSEE, `holidays` | Population per département, French public holidays |
@@ -58,6 +60,7 @@ src/
   market/market.py            EnergyMarket: high-level API (load → learn → predict a day)
 experiments/
   run_ablations.py            full ablation: feature blocks × models + naive benchmarks
+  run_output_models.py        model, history length and corrections for wind and solar output
   run_two_stage.py            walk-forward backtest of the two consecutive models
   results/                    metrics per fold, last-fold predictions, feature importances
 reports/
