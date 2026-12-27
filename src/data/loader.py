@@ -225,11 +225,11 @@ def load_meteo_forecast_dep(code: str, lat: float, lon: float, start: str, end: 
 
 
 def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
-                 suffix: str = "", max_retries: int = 60) -> pd.DataFrame:
+                 suffix: str = "", max_retries: int = 60, variables=METEO_VARS) -> pd.DataFrame:
     params = {
         "latitude": lat, "longitude": lon,
         "start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}",
-        "hourly": ",".join(v + suffix for v in METEO_VARS), "timezone": "GMT",
+        "hourly": ",".join(v + suffix for v in variables), "timezone": "GMT",
     }
     for attempt in range(1, max_retries + 1):
         try:
@@ -240,7 +240,7 @@ def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
             if r.status_code == 200:
                 df = pd.DataFrame(r.json()["hourly"])
                 df["time"] = pd.to_datetime(df["time"], utc=True)
-                return df.rename(columns={v + suffix: v for v in METEO_VARS})
+                return df.rename(columns={v + suffix: v for v in variables})
             if r.status_code != 429 and r.status_code < 500:
                 raise RuntimeError(f"[meteo] HTTP {r.status_code} : {r.text}")
             # Quotas gratuits par minute / heure / jour : le message dit lequel.
