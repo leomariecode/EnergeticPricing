@@ -340,6 +340,27 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
 # Codes ENTSO-E des filières renouvelables variables.
 RENEWABLE_PSR = {"solar": ("B16",), "wind": ("B18", "B19")}  # B18 = éolien en mer
 
+# Jours où ENTSO-E publie la production FR avec une heure de RETARD (solaire et éolien).
+# Repérés en comparant le centre de la journée solaire à celui du rayonnement (écart
+# de 1,0 h au lieu de 0,0), et confirmés sur l'éolien avec éCO2mix (RTE).
+GENERATION_LATE_DAYS = [
+    ("2023-05-31", "2023-06-01"), ("2023-07-19", "2023-07-24"), ("2023-07-27", "2023-07-27"),
+    ("2023-08-25", "2023-08-25"), ("2023-08-29", "2023-08-31"), ("2023-09-04", "2023-09-06"),
+    ("2023-09-09", "2023-09-12"), ("2023-09-15", "2024-04-01"),
+]
+
+
+def _fix_late_days(df: pd.DataFrame) -> pd.DataFrame:
+    # Remet à l'heure les jours de GENERATION_LATE_DAYS (df horaire, colonne 'time').
+    day = df["time"].dt.normalize()
+    late = pd.Series(False, index=df.index)
+    for first, last in GENERATION_LATE_DAYS:
+        late |= day.between(first, last)
+    cols = [c for c in df if c != "time"]
+    out = df.copy()
+    out[cols] = df[cols].where(~late, df[cols].shift(-1))
+    return out
+
 
 def _query_generation(psr: str, start: str, end: str) -> pd.Series | None:
     # Production réalisée d'une filière. Selon la date, l'API ajoute ou non une colonne
@@ -383,7 +404,7 @@ def load_renewable_generation(start: str, end: str) -> pd.DataFrame:
             # L'éolien en mer n'existe que depuis 2022 : absent = 0, si l'autre est publié.
             total = mw if total is None else total.add(mw, fill_value=0.0)
         out[f"{kind}_actual"] = total if total is not None else float("nan")
-    return out
+    return _fix_late_days(out)
 
 
 # ----------------------------------------------------------------------
@@ -448,7 +469,7 @@ def load_gas_price(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
 NUCLEAR_CACHE_DIR = CACHE_DIR / "nuclear"
 
 
-def load_nuclear_features(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
+def load_nuclear_features(start: str, end: str, freq: str = "1h", outages: bool = True) -> pd.DataFrame:
     # Renvoie 'time, nuclear_gen_d2, nuclear_gen_d2_trend, nuclear_planned_unavail'
     # au pas freq. Les colonnes manquantes (API indisponible) sont simplement absentes.
     step = "15min" if freq == "15min" else "1h"
@@ -468,7 +489,7 @@ def load_nuclear_features(start: str, end: str, freq: str = "1h") -> pd.DataFram
         out["date"] = out["time"].dt.normalize()
         out = out.merge(feats, on="date", how="left").drop(columns="date")
 
-    unavail = _nuclear_planned_unavailability(start, end)
+    unavail = _nuclear_planned_unavailability(start, end) if outages else None
     if unavail is not None:
         hourly = unavail.reindex(pd.date_range(full_idx.min().floor("h"),
                                                full_idx.max().floor("h"), freq="1h"),

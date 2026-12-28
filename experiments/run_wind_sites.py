@@ -44,7 +44,8 @@ def features(obs, fc, cap, m0) -> pd.DataFrame:
     for v in VARS:
         o = obs[v]
         if v in SPEEDS:
-            o = o * (fc[v][both].mean() / o[both].mean())
+            # Avant toute prévision archivée, pas de recalage possible (ni nécessaire).
+            o = o * (fc[v][both].mean() / o[both].mean()).fillna(1.0)
         x[v] = fc[v].where(np.repeat(is_fc[:, None], o.shape[1], 1), o)
     share = cap.div(cap.sum(axis=1), axis=0)
     sea = [c for c in cap if c.startswith("M")]
