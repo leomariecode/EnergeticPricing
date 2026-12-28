@@ -1,13 +1,16 @@
-"""
-Génère reports/EnergeticPricing_report.pdf à partir des sorties de
-experiments/run_ablations.py (dernier ablation_*.csv / folds_*.csv).
+"""Builds reports/EnergeticPricing_report.pdf from experiments/results.
 
-    python reports/build_report.py
+    python experiments/run_final_backtest.py   # replays 2026 with the shipped program
+    python reports/build_report.py             # needs Chrome or Edge
 """
 from __future__ import annotations
 
 import sys
+import tempfile
 from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "reports")]
 
 import matplotlib
 matplotlib.use("Agg")
@@ -15,489 +18,198 @@ import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from reportlab.lib import colors
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-from reportlab.lib.units import cm
-from reportlab.lib.utils import ImageReader
-from reportlab.platypus import (
-    Image, KeepTogether, PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
-)
 
-ROOT = Path(__file__).resolve().parents[1]
+import build_diagram
+from build_diagram import FIG, browser
+
 RES = ROOT / "experiments" / "results"
-FIG = ROOT / "reports" / "figures"
 OUT = ROOT / "reports" / "EnergeticPricing_report.pdf"
-REPO_URL = "https://github.com/leomariecode/EnergeticPricing"
+BLUE, ORANGE, GRAY, INK, INK2, GRID = "#257de0", "#f47230", "#a9a9a9", "#191919", "#666666", "#e6e6e6"
+WEEK = ("2026-11-30", "2026-12-06")  # contains the highest prices of the year
 
-DATA_START = pd.Timestamp("2023-01-01")  # START de experiments/run_ablations.py
-MATURE_MONTHS = 18  # plis dont la fenêtre d'entraînement couvre >= 18 mois
-
-# Palette catégorielle validée (mode clair) + encres neutres.
-BLUE, ORANGE, AQUA, GRAY = "#2a78d6", "#eb6834", "#1baf7a", "#8a8984"
-INK, INK2, GRID = "#0b0b0b", "#52514e", "#e4e3df"
-
-LABELS = {
-    ("naive_D-1", "benchmark"): "Naive: same hour D-1",
-    ("naive_D-7", "benchmark"): "Naive: same hour D-7",
-    ("Simple", "forecast_base"): "Ridge · weather + ENTSO-E forecasts",
-    ("Simple", "forecast_nocap"): "Ridge · + gas",
-    ("Simple", "forecast_full"): "Ridge · + gas + capacity",
-    ("Simple", "forecast_full_national"): "Ridge · full, national weather",
-    ("Simple", "reconstruction"): "Ridge · + neighbour prices*",
-    ("LightGBM", "forecast_base"): "LightGBM · weather + ENTSO-E forecasts",
-    ("LightGBM", "forecast_nocap"): "LightGBM · + gas",
-    ("LightGBM", "forecast_full"): "LightGBM · + gas + capacity",
-    ("LightGBM", "forecast_full_national"): "LightGBM · full, national weather",
-    ("LightGBM", "forecast_full_l1"): "LightGBM · full, L1 loss",
-    ("LightGBM", "reconstruction"): "LightGBM · + neighbour prices*",
-    ("LightGBM", "forecast_full_nuke_gen"): "LightGBM · full + nuclear output D-2",
-    ("LightGBM", "forecast_full_nuke_delta"): "LightGBM · full + all nuclear features",
-    ("LightGBM", "forecast_full_negfeat"): "LightGBM · full + negative-price features",
-    ("LightGBM_hurdle", "forecast_full_hurdle"): "Two-regime LightGBM (hurdle)",
-    ("LightGBM_hurdle", "forecast_full_hurdle_negfeat"): "Hurdle + negative-price features",
-}
-# Lignes de la figure 1 (les Ridge divergents restent dans le tableau).
-FIG1_ROWS = [
-    ("naive_D-7", "benchmark"), ("naive_D-1", "benchmark"),
-    ("Simple", "forecast_base"), ("Simple", "forecast_nocap"),
-    ("LightGBM", "forecast_base"), ("LightGBM", "forecast_nocap"),
-    ("LightGBM", "forecast_full_national"), ("LightGBM", "forecast_full_l1"),
-    ("LightGBM", "forecast_full_nuke_delta"),
-    ("LightGBM", "forecast_full"), ("LightGBM", "reconstruction"),
-]
+plt.rcParams.update({
+    "font.family": ["Segoe UI", "Arial", "DejaVu Sans"], "font.size": 10, "text.color": INK, "axes.labelcolor": INK2,
+    "xtick.color": INK2, "ytick.color": INK2, "axes.edgecolor": GRID, "axes.spines.top": False, "axes.spines.right": False,
+    "axes.spines.left": False, "axes.grid": True, "grid.color": GRID, "axes.axisbelow": True, "ytick.major.size": 0,
+    "svg.fonttype": "none", "legend.frameon": False,
+})
 
 
-def _latest(pattern: str) -> Path:
-    files = sorted(RES.glob(pattern))
-    if not files:
-        sys.exit(f"Aucun fichier {pattern} dans {RES} : lancer experiments/run_ablations.py")
-    return files[-1]
-
-
-def _style_axes(ax, grid_axis="y"):
-    for s in ("top", "right"):
-        ax.spines[s].set_visible(False)
-    for s in ("left", "bottom"):
-        ax.spines[s].set_color(GRID)
-    ax.tick_params(colors=INK2, labelsize=8)
-    ax.grid(True, axis=grid_axis, color=GRID, linewidth=0.6)
-    ax.set_axisbelow(True)
-
-
-# ----------------------------------------------------------------------
-# Figures
-# ----------------------------------------------------------------------
-def fig_mae(summary: pd.DataFrame, path: Path):
-    # Deux barres par modèle (même unité, même axe) : MAE sur les 5 plis et sur
-    # les plis "matures" (>= 18 mois d'historique d'entraînement).
-    d = summary.set_index(["model", "config"]).loc[FIG1_ROWS].reset_index()
-    y = np.arange(len(d))
-    h = 0.38
-    fig, ax = plt.subplots(figsize=(7.2, 3.15))
-    ax.barh(y + h / 2, d["mae_all"], height=h - 0.04, color="#a9c8ef", label="All 5 folds")
-    ax.barh(y - h / 2, d["mae_mature"], height=h - 0.04, color=BLUE,
-            label=f"Folds with ≥ {MATURE_MONTHS} months of training data")
-    for yi, (a, m) in enumerate(zip(d["mae_all"], d["mae_mature"])):
-        ax.text(a + 0.3, yi + h / 2, f"{a:.1f}", va="center", fontsize=7, color=INK2)
-        ax.text(m + 0.3, yi - h / 2, f"{m:.1f}", va="center", fontsize=7, color=INK)
-    ax.set_yticks(y)
-    ax.set_yticklabels([LABELS[(m, c)] for m, c in zip(d["model"], d["config"])])
-    for lbl, c in zip(ax.get_yticklabels(), d["config"]):
-        if c == "benchmark":
-            lbl.set_color(INK2)
-    ax.axhline(1.5, color=GRID, linewidth=0.8)
-    ax.set_xlabel("Out-of-sample MAE (EUR/MWh)", fontsize=8, color=INK2)
-    _style_axes(ax, grid_axis="x")
-    ax.tick_params(axis="y", labelsize=7.5, colors=INK)
-    ax.legend(fontsize=7.5, frameon=False, loc="lower right", bbox_to_anchor=(1, 1), ncol=2)
-    fig.tight_layout()
-    fig.savefig(path, dpi=220)
+def save(fig, name):
+    fig.savefig(FIG / f"{name}.png", dpi=200, bbox_inches="tight", facecolor="white")
     plt.close(fig)
 
 
-def fig_week(tag: str, path: Path, days: int = 14):
-    lf = pd.read_parquet(RES / f"last_fold_{tag}.parquet")
-    lf["time"] = pd.to_datetime(lf["time"])
-    lf = lf.set_index("time").sort_index()
-    # Fenêtre de 2 semaines la plus volatile du dernier pli.
-    end = lf["y_true"].rolling(f"{days}D").std().idxmax()
-    w = lf.loc[end - pd.Timedelta(days=days):end]
-    fig, ax = plt.subplots(figsize=(7.2, 1.75))
-    ax.plot(w.index, w["y_true"], color=INK, linewidth=1.2, label="Actual day-ahead price")
-    ax.plot(w.index, w["y_pred"], color=BLUE, linewidth=1.2,
-            label="LightGBM forecast (ex-ante information only)")
-    ax.axhline(0, color=GRAY, linewidth=0.6)
-    ax.set_ylabel("EUR/MWh", fontsize=8, color=INK2)
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%d %b"))
-    ax.xaxis.set_major_locator(mdates.DayLocator(interval=2))
-    _style_axes(ax)
-    ax.legend(fontsize=7.5, frameon=False, loc="lower left", ncol=2)
-    fig.tight_layout()
-    fig.savefig(path, dpi=220)
-    plt.close(fig)
-    return w.index.min(), w.index.max()
+def figure_months(d):
+    e = d[["predicted", "day_before"]].sub(d["actual"], axis=0).abs().groupby(d.index.month).mean()
+    fig, ax = plt.subplots(figsize=(8.2, 3))
+    x = np.arange(len(e))
+    for k, (c, color, label) in enumerate((("day_before", GRAY, "Same price as the day before"), ("predicted", BLUE, "Our model"))):
+        bars = ax.bar(x + (k - 0.5) * 0.42, e[c], 0.38, color=color, label=label)
+        if c == "predicted":
+            ax.bar_label(bars, fmt="%.0f", fontsize=9, padding=2, color=INK)
+    ax.set_xticks(x, [pd.Timestamp(2026, m, 1).strftime("%b") for m in e.index])
+    ax.grid(axis="x", visible=False)
+    ax.set_ylabel("Mean error, EUR/MWh")
+    ax.set_ylim(0, 50)
+    ax.legend(loc="upper left", ncols=2, bbox_to_anchor=(0, 1.16))
+    save(fig, "error_by_month")
+    return e
 
 
-def fig_importance(tag: str, path: Path, top: int = 8):
-    imp = pd.read_csv(RES / f"importance_{tag}.csv").head(top).iloc[::-1]
-    fig, ax = plt.subplots(figsize=(7.2, 1.6))
-    ax.barh(imp["group"], 100 * imp["share"], color=BLUE, height=0.6)
-    for yi, v in enumerate(100 * imp["share"]):
-        ax.text(v + 0.5, yi, f"{v:.1f}%", va="center", fontsize=7.5, color=INK)
-    ax.set_xlabel("Share of total split gain (%)", fontsize=8, color=INK2)
-    _style_axes(ax, grid_axis="x")
-    ax.tick_params(axis="y", labelsize=7.5, colors=INK)
-    fig.tight_layout()
-    fig.savefig(path, dpi=220)
-    plt.close(fig)
+def figure_week(d):
+    w = d.loc[WEEK[0]:WEEK[1]]
+    fig, ax = plt.subplots(figsize=(8.2, 3))
+    ax.plot(w.index, w["actual"], color=INK, lw=1.8, label="Actual")
+    ax.plot(w.index, w["predicted"], color=BLUE, lw=1.8, label="Predicted the day before")
+    ax.xaxis.set_major_locator(mdates.DayLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%a %d %b"))
+    ax.set_xlim(w.index[0], w.index[-1])
+    ax.set_ylabel("EUR/MWh")
+    ax.legend(loc="upper left", ncols=2, bbox_to_anchor=(0, 1.16))
+    save(fig, "example_week")
 
 
-def fig_folds(folds: pd.DataFrame, path: Path):
-    series = [
-        (("naive_D-1", "benchmark"), GRAY, "Naive D-1"),
-        (("Simple", "forecast_nocap"), ORANGE, "Ridge (best linear)"),
-        (("LightGBM", "forecast_full"), BLUE, "LightGBM (main model)"),
-    ]
-    fig, ax = plt.subplots(figsize=(7.2, 1.85))
-    width = 0.26
-    labels = None
-    for k, ((m, c), col, lab) in enumerate(series):
-        f = folds[(folds["model"] == m) & (folds["config"] == c)].sort_values("fold")
-        x = np.arange(len(f)) + (k - 1) * width
-        ax.bar(x, f["mae"], width=width - 0.03, color=col, label=lab)
-        if labels is None:
-            labels = [
-                f"{pd.Timestamp(s):%b %y}–{pd.Timestamp(e):%b %y}\n"
-                f"train ≈ {tm:.0f} mo"
-                for s, e, tm in zip(f["test_start"], f["test_end"], f["train_months"])
-            ]
-    ax.set_xticks(np.arange(len(labels)))
-    ax.set_xticklabels(labels, fontsize=7)
-    ax.set_ylabel("MAE (EUR/MWh)", fontsize=8, color=INK2)
-    _style_axes(ax)
-    ax.legend(fontsize=7.5, frameon=False, ncol=3, loc="upper right")
-    fig.tight_layout()
-    fig.savefig(path, dpi=220)
-    plt.close(fig)
+def figure_blocks(valid):
+    ref = "LightGBM:2017:price:base"
+    names = {"d1": "Change since the day before", "prices2": "Detailed past prices", "weatherDep": "Weather of 96 départements",
+             "capacity": "Installed capacity", "gas2": "Changes in gas price", "weatherFR": "National weather",
+             "weatherReg": "Weather of 13 regions", "neg": "Negative-price signals"}
+    v = valid.loc[[f"{ref}+{b}:M" for b in names]].set_axis(list(names.values())).sort_values("MAE_gap", ascending=False)
+    fig, ax = plt.subplots(figsize=(8.2, 3))
+    ax.barh(v.index, v["MAE_gap"], 0.6, color=[BLUE if g + 2 * u < 0 else GRAY for g, u in zip(v["MAE_gap"], v["uncertainty"])])
+    ax.errorbar(v["MAE_gap"], v.index, xerr=2 * v["uncertainty"], fmt="none", ecolor=INK, elinewidth=1, capsize=3)
+    ax.axvline(0, color=INK2, lw=1)
+    ax.grid(axis="y", visible=False)
+    ax.set_xlabel("Change in mean error, EUR/MWh (line: 95% interval)")
+    save(fig, "variable_blocks")
 
 
-# ----------------------------------------------------------------------
-# Document
-# ----------------------------------------------------------------------
-def build():
+def table(rows, head, align="") -> str:
+    cell = lambda t, r: f"<{t}>" + f"</{t}><{t}>".join(str(c) for c in r) + f"</{t}>"
+    return (f'<table class="{align}"><thead><tr>{cell("th", head)}</tr></thead><tbody>'
+            + "".join(f"<tr>{cell('td', r)}</tr>" for r in rows) + "</tbody></table>")
+
+
+CSS = """
+@page{size:A4;margin:17mm 18mm 16mm}
+*{box-sizing:border-box}body{font:10.5pt/1.5 "Segoe UI",Arial,sans-serif;color:#191919;margin:0}
+h1{font-size:20pt;line-height:1.15;margin:0 0 4pt}h2{font-size:15pt;margin:20pt 0 6pt;break-after:avoid}
+p{margin:0 0 7pt}ul{margin:0 0 8pt;padding-left:15pt}li{margin:2pt 0}
+.lead{color:#666;margin-bottom:14pt}
+img{width:100%;display:block}.side{display:grid;grid-template-columns:1fr 1fr;gap:18pt;align-items:start}figure{margin:8pt 0 10pt;break-inside:avoid}figcaption{font-weight:600;margin-bottom:4pt}
+table{border-collapse:collapse;width:100%;margin:6pt 0 10pt;font-size:9.5pt;break-inside:avoid}
+th{text-align:left;color:#666;font-weight:600;border-bottom:1.2pt solid #191919;padding:4pt 8pt 4pt 0}
+td:first-child{min-width:78pt}td{border-bottom:.6pt solid #ddd;padding:4pt 8pt 4pt 0;vertical-align:top}
+.num td:not(:first-child),.num th:not(:first-child){text-align:right}
+code{font:9pt Consolas,monospace}
+"""
+
+
+def main():
+    d = pd.read_parquet(RES / "final_backtest_2026.parquet")
+    s = pd.read_csv(RES / "final_backtest_2026.csv", index_col=0)
+    valid = pd.read_csv(RES / "price_models_valid.csv", index_col="config")
+    share = pd.read_csv(RES / "variable_groups.csv", index_col=0)["share"]
+    m, n = s.loc["predicted"], s.loc["day_before"]
     FIG.mkdir(parents=True, exist_ok=True)
-    res = pd.read_csv(_latest("ablation_*.csv"))
-    folds = pd.read_csv(_latest("folds_*.csv"))
-    folds["train_months"] = (
-        (pd.to_datetime(folds["test_start"]) - DATA_START).dt.days / 30.44
-    )
-    folds["mature"] = folds["train_months"] >= MATURE_MONTHS
+    build_diagram.main(m.MAE)
+    months = figure_months(d)
+    figure_week(d)
+    figure_blocks(valid)
 
-    summary = (
-        folds.groupby(["model", "config"])
-        .apply(lambda g: pd.Series({
-            "mae_all": g["mae"].mean(),
-            "mae_mature": g.loc[g["mature"], "mae"].mean(),
-            "r2_mature": g.loc[g["mature"], "r2"].mean(),
-        }), include_groups=False)
-        .reset_index()
-        .merge(res[["model", "config", "test_rmse", "test_r2", "n_features",
-                    "spike_recall", "spike_precision", "ampl_ratio"]],
-               on=["model", "config"], how="left")
-    )
+    err = (d["predicted"] - d["actual"]).abs()
+    worst = err.groupby(d.index.normalize()).mean().nlargest(1)
+    rich = "2017:price:base+d1+gas2+prices2"
+    trio = "LightGBM&LightGBM_L1&XGBoost"
+    early, late = months["predicted"].loc[1:8], months["predicted"].loc[9:12]
+    img = lambda name: (FIG / f"{name}.png").as_uri()
 
-    def row(m, c):
-        r = summary[(summary["model"] == m) & (summary["config"] == c)]
-        return r.iloc[0]
+    results = table([
+        ["Our model", f"{m.MAE:.1f}", f"{m.RMSE:.1f}", f"{m.R2:.2f}", f"{m.day_rank:.2f}", f"{m.MAE_neg_price:.1f}"],
+        ["Same price as the day before", f"{n.MAE:.1f}", f"{n.RMSE:.1f}", f"{n.R2:.2f}", f"{n.day_rank:.2f}", f"{n.MAE_neg_price:.1f}"],
+    ], ["2026", "Mean error", "RMSE", "R²", "Hour ranking", "Error when price ≤ 0"], "num")
+    models = table([[label, f"{valid.loc[c, 'MAE']:.1f}"] for label, c in (
+        ("Same price as the day before", "day_before"), ("LightGBM, 20 basic variables", "LightGBM:2017:price:base:M"),
+        ("Ridge (linear regression), 33 variables", f"Ridge:{rich}:M"), ("RandomForest, 33 variables", f"RandomForest:{rich}:M"),
+        ("LightGBM, 33 variables", f"LightGBM:{rich}:M"), ("XGBoost, 33 variables", f"XGBoost:{rich}:M"),
+        ("Average of 2 LightGBM + XGBoost, 33 variables", f"{trio}:{rich}:M"),
+        ("Same average, 37 variables (chosen)", f"{trio}:{rich}+capacity+nuclear:M"))],
+        ["Jul 2024 – Dec 2025", "Mean error, EUR/MWh"], "num")
+    history = table([[a, f"{valid.loc[f'LightGBM:{b}:price:base:M', 'MAE']:.1f}"] for a, b in (
+        ("Since October 2017", "2017"), ("Since 2017, without the 2021–2022 crisis", "2017x"), ("Since 2019", "2019"), ("Since 2021", "2021"), ("Since 2023", "2023"))],
+        ["Training history", "Mean error"], "num")
+    groups = table([[g, f"{v:.0%}"] for g, v in share.items()], ["Group of variables", "Share of the gain"], "num")
+    variables = table([
+        ["Supply and demand", "Load forecast by RTE, estimated wind, estimated solar, and residual load (load − wind − solar)", "4"],
+        ["Since the day before", "Change in each of these four since the same hour the day before", "4"],
+        ["Hour to hour", "Change in each of these four since the previous hour", "4"],
+        ["Past prices", "Same hour 1, 2 and 7 days earlier; same-hour mean over 7 days; mean, minimum, maximum and last price of the day before", "8"],
+        ["Gas", "Last known TTF close (D-2), and its change over 1, 7 and 28 days", "4"],
+        ["Nuclear", "Mean output two days earlier, and its change over one week", "2"],
+        ["Installed capacity", "Total solar and total wind capacity", "2"],
+        ["Calendar", "Hour, day of week, month, day of year, weekend or public holiday, and cyclic versions of hour and month", "9"],
+    ], ["Group", "Content", "Count"])
+    sources = table([
+        ["ENTSO-E", "Day-ahead price, RTE load forecast, actual solar, wind and nuclear output"],
+        ["Open-Meteo", "Weather issued 48 h ahead (from February 2024) and observed weather (before), for 96 départements and 41 wind points"],
+        ["ODRE and RTE", "Registry of generation sites, scaled to RTE's official regional capacity"],
+        ["Yahoo Finance", "TTF gas front-month price"],
+    ], ["Source", "Data"])
 
-    naive1 = row("naive_D-1", "benchmark")
-    best = row("LightGBM", "forecast_full")
-    recon = row("LightGBM", "reconstruction")
-    nocap = row("LightGBM", "forecast_nocap")
-    base = row("LightGBM", "forecast_base")
-    nat = row("LightGBM", "forecast_full_national")
-    l1 = row("LightGBM", "forecast_full_l1")
-    ridge = row("Simple", "forecast_nocap")
-    nuke_gen = row("LightGBM", "forecast_full_nuke_gen")
-    nuke = row("LightGBM", "forecast_full_nuke_delta")
-    hurdle = row("LightGBM_hurdle", "forecast_full_hurdle_negfeat")
-
-    def neg_stats(m, c):
-        # Erreur et biais sur les heures à prix <= 0 des plis matures, pondérés
-        # par le nombre de ces heures dans chaque pli.
-        g = folds[(folds["model"] == m) & (folds["config"] == c) & folds["mature"]]
-        w = g["n_neg"]
-        return (g["mae_neg"] * w).sum() / w.sum(), (g["bias_neg"] * w).sum() / w.sum()
-
-    neg_naive = neg_stats("naive_D-1", "benchmark")
-    neg_best = neg_stats("LightGBM", "forecast_full")
-    neg_hurdle = neg_stats("LightGBM_hurdle", "forecast_full_hurdle_negfeat")
-    imp_nuke = pd.read_csv(RES / "importance_LightGBM_forecast_full_nuke_delta.csv").set_index("group")["share"]
-    skill_mature = 1 - best["mae_mature"] / naive1["mae_mature"]
-    skill_all = 1 - best["mae_all"] / naive1["mae_all"]
-    n_mature = int(folds.loc[folds["model"] == "naive_D-1", "mature"].sum())
-    mature_start = pd.Timestamp(folds.loc[folds["mature"], "test_start"].min())
-    test_end = pd.Timestamp(folds["test_end"].max())
-    test_start = pd.Timestamp(folds["test_start"].min())
-
-    fig_mae(summary, FIG / "mae.png")
-    w0, w1 = fig_week("LightGBM_forecast_full", FIG / "week.png")
-    fig_importance("LightGBM_forecast_full", FIG / "importance.png")
-    fig_folds(folds, FIG / "folds.png")
-    imp = pd.read_csv(RES / "importance_LightGBM_forecast_full.csv").set_index("group")["share"]
-
-    # --- Styles -------------------------------------------------------
-    ss = getSampleStyleSheet()
-    body = ParagraphStyle("body", parent=ss["Normal"], fontName="Helvetica", fontSize=9.2,
-                          leading=12.6, textColor=colors.HexColor(INK), spaceAfter=5)
-    small = ParagraphStyle("small", parent=body, fontSize=7.8, leading=10,
-                           textColor=colors.HexColor(INK2))
-    h1 = ParagraphStyle("h1", parent=body, fontName="Helvetica-Bold", fontSize=18, leading=22,
-                        spaceAfter=2)
-    sub = ParagraphStyle("sub", parent=body, fontSize=9.5, textColor=colors.HexColor(INK2),
-                         spaceAfter=9)
-    h2 = ParagraphStyle("h2", parent=body, fontName="Helvetica-Bold", fontSize=11.5,
-                        leading=15, spaceBefore=8, spaceAfter=4, textColor=colors.HexColor(BLUE))
-    bullet = ParagraphStyle("bullet", parent=body, leftIndent=11, bulletIndent=2, spaceAfter=2.5)
-    cell = ParagraphStyle("cell", parent=body, fontSize=8, leading=10, spaceAfter=0)
-    cellb = ParagraphStyle("cellb", parent=cell, fontName="Helvetica-Bold")
-
-    def P(t, s=body):
-        return Paragraph(t, s)
-
-    def B(items):
-        return [Paragraph(t, bullet, bulletText="•") for t in items]
-
-    def table(data, widths, zebra=True, bold_rows=()):
-        rows = [[P(str(c), cellb if i == 0 or i in bold_rows else cell) for c in r]
-                for i, r in enumerate(data)]
-        t = Table(rows, colWidths=widths, repeatRows=1)
-        st = [
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef3fb")),
-            ("LINEBELOW", (0, 0), (-1, 0), 0.6, colors.HexColor(BLUE)),
-            ("VALIGN", (0, 0), (-1, -1), "TOP"),
-            ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
-            ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ]
-        if zebra:
-            for i in range(2, len(rows), 2):
-                st.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor("#f7f7f5")))
-        t.setStyle(TableStyle(st))
-        return t
-
-    def img(p, w=17.0):
-        iw, ih = ImageReader(str(p)).getSize()
-        return Image(str(p), width=w * cm, height=w * cm * ih / iw)
-
-    def link(url):
-        return f"<link href='{url}' color='{BLUE}'>{url.replace('https://', '')}</link>"
-
-    S = []
-    # --- En-tête ------------------------------------------------------
-    S += [
-        P("Forecasting French Day-Ahead Power Prices", h1),
-        P(f"Weather- and fundamentals-driven ML model for the EPEX Spot FR auction · Léo Marie · "
-          f"{link(REPO_URL)}", sub),
-    ]
-    S.append(table([
-        ["Target", "Information set", "Backtest", "Main model", "vs. naive D-1"],
-        ["FR day-ahead price, 24 hourly values (EUR/MWh)",
-         "Only data known before gate closure (D-1, 12:00 CET)",
-         f"{test_start:%b %Y} – {test_end:%b %Y}, 5 expanding folds",
-         f"LightGBM, {int(best['n_features'])} features",
-         f"<b>MAE −{100 * skill_mature:.0f}%</b> ({naive1['mae_mature']:.1f} → "
-         f"{best['mae_mature']:.1f}) once ≥ {MATURE_MONTHS} months of history"],
-    ], [3.5 * cm, 3.6 * cm, 3.3 * cm, 3.0 * cm, 3.8 * cm], zebra=False))
-    S.append(Spacer(1, 4))
-
-    # --- 1. Problème ---------------------------------------------------
-    S.append(P("1 · Problem", h2))
-    S.append(P(
-        "The French day-ahead price is set every day at 12:00 CET by the coupled European auction "
-        "(EPEX Spot / EUPHEMIA) for each hour of the next day (15-minute products since Oct. 2025). It is the "
-        "reference for spot hedging, battery and flexibility scheduling, and the anchor of intraday trading. "
-        "It is driven by <b>residual load</b> (demand minus wind and solar), by the <b>marginal technology</b> "
-        "(gas plants set the price when nuclear, hydro and renewables do not cover demand) and by "
-        "<b>cross-border coupling</b>. The project forecasts the 24 hourly prices of D+1 using <b>only "
-        "information available before gate closure</b>, and measures what each block of information is worth "
-        "against naive persistence."
-    ))
-
-    # --- 2. Données ---------------------------------------------------
-    S.append(P("2 · Data", h2))
-    S.append(table([
-        ["Source", "Variables", "Granularity", "Use in the model"],
-        ["ENTSO-E Transparency Platform",
-         "FR day-ahead price (target); day-ahead forecasts of load, wind and solar; DA prices of "
-         "DE, BE, ES, IT-North, CH", "Hourly (15 min since Oct. 2025)",
-         "Target; residual load and its ramps. Neighbour prices only in the <i>reconstruction</i> "
-         "upper bound"],
-        ["Open-Meteo (ERA5 archive + forecast API)",
-         "Temperature, 10 m wind speed, shortwave radiation, cloud cover, precipitation",
-         "Hourly, 96 départements (prefecture coordinates)",
-         "480 spatial weather features (5 variables × 96 départements)"],
-        ["ODRE national installation registry",
-         "Solar and wind capacity per département with commissioning date", "Daily steps",
-         "Point-in-time installed capacity; <i>renewable potential</i> = Σ<sub>dept</sub> capacity × "
-         "radiation (solar) or × wind speed<super>3</super> (wind)"],
-        ["ICE Endex TTF front-month (via Yahoo Finance)", "Natural-gas price (EUR/MWh)", "Daily close",
-         "Marginal-cost proxy, lagged 2 days (last settlement known at gate closure)"],
-        ["ENTSO-E · nuclear", "Actual nuclear output; planned unavailability messages (REMIT)",
-         "Hourly · per event", "Output of D-2, planned outage MW at D, their change vs D-1, "
-         "residual load net of available nuclear (tested, not retained)"],
-        ["INSEE · French calendar", "Population by département · public holidays",
-         "Static · daily", "Population-weighted national weather; holidays treated as weekends"],
-    ], [3.4 * cm, 5.0 * cm, 2.9 * cm, 5.9 * cm]))
-    S.append(P(
-        f"Sample: Jan 2023 – Apr 2026, about 29,200 hourly observations. All API calls are cached as parquet; "
-        "the dataset and every result in this note rebuild with one command.", small))
-
-    # --- 3. Méthode ----------------------------------------------------
-    S.append(P("3 · Methodology", h2))
-    S += B([
-        "<b>No look-ahead.</b> Each feature is checked against what is known at D-1 noon: price lags at "
-        "D-1 and D-7, gas settlement of D-2, nuclear output of D-2, ENTSO-E day-ahead forecasts, calendar. Neighbour DA prices clear "
-        "<i>simultaneously</i> with France, so they are excluded from all forecasting models and kept only "
-        "in a <i>reconstruction</i> run that shows how large this leak is.",
-        "<b>Features from market structure:</b> residual-load forecast and hour-to-hour ramps (morning and "
-        "evening solar ramps), capacity-weighted renewable potential, cyclical hour and month encodings, "
-        "French public holidays.",
-        "<b>Validation:</b> rolling-origin cross-validation with 5 expanding windows of about 6.5 months of "
-        "test each. LightGBM early-stops on the tail of the <i>training</i> window, never on the test fold.",
-        "<b>Benchmarks:</b> naive persistence (same hour D-1 and D-7) on the same folds. Ridge regression is "
-        "the linear baseline, LightGBM the main model, and an auxiliary LightGBM classifier flags price spikes "
-        "(outside the 5–95% quantiles, including negative prices).",
-    ])
-
-    # --- 4. Résultats -------------------------------------------------
-    S.append(PageBreak())
-    S.append(P("4 · Results", h2))
-    S.append(KeepTogether([
-        img(FIG / "mae.png"),
-        P("Figure 1 – Out-of-sample MAE by model and feature set (lower is better). Dark bars: the "
-          f"{n_mature} folds tested from {mature_start:%b %Y} onwards, trained on ≥ {MATURE_MONTHS} months. "
-          "*Uses neighbour prices that are unknown before the auction: an upper bound, not a forecast.",
-          small),
-    ]))
-
-    order = [("naive_D-1", "benchmark"), ("naive_D-7", "benchmark"),
-             ("Simple", "forecast_nocap"), ("Simple", "forecast_full"),
-             ("LightGBM", "forecast_base"), ("LightGBM", "forecast_nocap"),
-             ("LightGBM", "forecast_full_national"), ("LightGBM", "forecast_full_l1"),
-             ("LightGBM", "forecast_full_nuke_gen"), ("LightGBM", "forecast_full_nuke_delta"),
-             ("LightGBM_hurdle", "forecast_full_hurdle_negfeat"),
-             ("LightGBM", "forecast_full"), ("LightGBM", "reconstruction")]
-    tab = [["Model · features", "MAE, all folds", f"MAE, ≥ {MATURE_MONTHS} mo", "R², all folds",
-            f"R², ≥ {MATURE_MONTHS} mo"]]
-    for m, c in order:
-        r = row(m, c)
-        r2_all = f"{r['test_r2']:.2f}" if r["test_r2"] > -1 else "&lt; 0 (diverges)"
-        tab.append([LABELS[(m, c)], f"{r['mae_all']:.1f}", f"{r['mae_mature']:.1f}", r2_all,
-                    f"{r['r2_mature']:.2f}"])
-    S.append(table(tab, [6.6 * cm, 2.4 * cm, 2.6 * cm, 2.8 * cm, 2.6 * cm],
-                   bold_rows=[order.index(("LightGBM", "forecast_full")) + 1]))
-    S.append(P("EUR/MWh. R² below zero means a few extreme errors dominate: the linear model extrapolates "
-               "on the trending capacity features.", small))
-
-    S.append(P("Key findings", h2))
-    S += B([
-        f"<b>The model beats persistence by {100 * skill_mature:.0f}% once it has seen a full seasonal "
-        f"cycle</b>: MAE {best['mae_mature']:.1f} vs {naive1['mae_mature']:.1f} EUR/MWh, R² "
-        f"{best['r2_mature']:.2f}, on every one of the last {n_mature} folds. With 6 to 13 months of "
-        f"history it does <i>worse</i> than persistence (Figure 2), which is why the 5-fold average gain is "
-        f"only {100 * skill_all:.0f}%. In practice it needs at least 18 months of training data.",
-        f"<b>Installed capacity is the most valuable block.</b> Capacity-weighted renewable potential cuts "
-        f"the MAE from {nocap['mae_mature']:.1f} to {best['mae_mature']:.1f} on mature folds and stabilises "
-        f"the short-history folds (from {nocap['mae_all']:.1f} to {best['mae_all']:.1f} over all folds). "
-        f"Département-level weather beats national averages ({nat['mae_mature']:.1f} → "
-        f"{best['mae_mature']:.1f}).",
-        f"<b>What did not help:</b> the 2-day-lagged gas price ({base['mae_mature']:.1f} without vs "
-        f"{nocap['mae_mature']:.1f} with) and an L1 loss ({l1['mae_mature']:.1f}). A Ridge on weather "
-        f"and ENTSO-E forecasts is a strong linear baseline ({ridge['mae_mature']:.1f}); LightGBM's edge "
-        "comes from using the capacity features, which make the linear model unstable.",
-        f"<b>Nuclear availability adds nothing over yesterday's price (2024-2026).</b> Nuclear output of "
-        f"D-2, planned outages, their day-on-day change and the residual load left to thermal plants "
-        f"({nuke_gen['mae_mature']:.2f} / {nuke['mae_mature']:.2f} vs {best['mae_mature']:.2f}). The model "
-        f"uses the thermal residual load ({100 * imp_nuke.get('thermal_residual', 0):.0f}% of gain) but as a "
-        "substitute for residual load: the fleet moves over weeks, so its state is already priced in D-1. "
-        "Caveat: ENTSO-E only serves the <i>last</i> revision of each REMIT message, republished in Oct. 2025, "
-        "so forced outages were excluded to avoid look-ahead.",
-        f"<b>Neighbour prices are a leakage trap.</b> Adding them drops the MAE to {recon['mae_all']:.1f} "
-        "and a single coupled neighbour (Belgium) takes most of the model's importance. Results that include "
-        "such features overstate what can be achieved before the auction. This project's own first version "
-        "made that mistake.",
-        f"<b>Negative prices remain the main blind spot.</b> Hours at or below 0 (mostly 10:00–16:00, "
-        f"weekends, April–June; 1.5% of hours in H1 2023, 11% in H1 2025) are over-forecast by "
-        f"+{neg_best[1]:.0f} EUR/MWh on average, worse than persistence on those hours (MAE "
-        f"{neg_best[0]:.1f} vs {neg_naive[0]:.1f}). A two-regime <i>hurdle</i> model (classifier "
-        f"P(price ≤ 0) × regime-specific regressors) with targeted features (renewable share, bridge days, "
-        f"solar on non-working days, negative hours at D-1/D-7) barely moves the needle: overall MAE "
-        f"{hurdle['mae_mature']:.1f}, negative-hour MAE {neg_hurdle[0]:.1f}, bias +{neg_hurdle[1]:.0f}. "
-        "The classifier is never confident enough to switch regime, and the base rate keeps rising "
-        "with solar capacity, which tree models cannot extrapolate.",
-    ])
-
-    S.append(Spacer(1, 4))
-    S.append(KeepTogether([
-        img(FIG / "folds.png"),
-        P("Figure 2 – MAE per test fold, with the length of the training window. The model needs a full "
-          "seasonal cycle; once it has one, it beats persistence on every fold.", small),
-    ]))
-    S.append(Spacer(1, 1))
-    S.append(KeepTogether([
-        img(FIG / "week.png"),
-        P(f"Figure 3 – Hourly forecast vs actual over the most volatile two weeks of the last test fold "
-          f"({w0:%d %b %Y} – {w1:%d %b %Y}), out-of-sample. The level and daily shape are tracked; the "
-          "negative-price troughs on sunny, windy weekends are missed.", small),
-    ]))
-    S.append(Spacer(1, 1))
-    S.append(KeepTogether([
-        img(FIG / "importance.png"),
-        P(f"Figure 4 – Feature importance of the main model (share of split gain; département weather grouped "
-          f"by variable). Yesterday's price ({100 * imp.get('price_lag_1d', 0):.0f}%) and the residual-load "
-          f"forecast ({100 * imp.get('net_load_estimate', 0):.0f}%) dominate, followed by département wind "
-          "speed and installed capacity.", small),
-    ]))
-
-    # --- 5. Limites / prochaines étapes -------------------------------
-    S.append(P("5 · Limitations and next steps", h2))
-    S += B([
-        "<b>Weather is reanalysis, not forecast.</b> Historical weather is ERA5 (what actually happened), "
-        "whereas a live model sees D-1 weather forecasts, so backtest errors are slightly optimistic. Next "
-        "step: train on archived forecast runs (Open-Meteo historical forecasts, ECMWF).",
-        "<b>Point-in-time fundamentals:</b> nuclear features need a REMIT feed with the full revision "
-        "history (as-of D-1 view, including forced outages); hydro reservoir levels, interconnection "
-        "capacities and the EUA carbon price are still missing. They are the likeliest sources of the "
-        "missed spikes.",
-        "<b>From point forecast to P&amp;L:</b> quantile forecasts (quantile LightGBM) "
-        "scored with pinball loss, so that the negative-price risk is a "
-        "probability rather than a missed point; then a battery-arbitrage backtest at 15-minute resolution "
-        "to express the gain in EUR.",
-    ])
-    S.append(Spacer(1, 5))
-    S.append(P(
-        "<b>Stack:</b> Python, pandas, LightGBM, scikit-learn, entsoe-py, "
-        "Open-Meteo API. <b>Reproduce:</b> <font face='Courier'>python experiments/run_ablations.py</font> "
-        f"then <font face='Courier'>python reports/build_report.py</font>. <b>Code:</b> {link(REPO_URL)}",
-        small))
-
-    def footer(canvas, doc):
-        canvas.saveState()
-        canvas.setFont("Helvetica", 7.5)
-        canvas.setFillColor(colors.HexColor(INK2))
-        canvas.drawString(2 * cm, 1.1 * cm, "Léo Marie · French day-ahead price forecasting")
-        canvas.drawRightString(A4[0] - 2 * cm, 1.1 * cm, f"{doc.page}")
-        canvas.restoreState()
-
-    doc = SimpleDocTemplate(
-        str(OUT), pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm,
-        topMargin=1.6 * cm, bottomMargin=1.7 * cm,
-        title="Forecasting French Day-Ahead Power Prices", author="Léo Marie",
-    )
-    doc.build(S, onFirstPage=footer, onLaterPages=footer)
-    print(f"PDF écrit : {OUT}")
+    page = f"""<!doctype html><html lang="en"><meta charset="utf-8"><title>EnergeticPricing: model report</title><style>{CSS}</style>
+<h1>Forecasting the French day-ahead electricity price</h1>
+<p class="lead">EnergeticPricing · model report · data up to 25 December 2026</p>
+<p><b>In 2026 the model is wrong by {m.MAE:.1f} EUR/MWh on average, against {n.MAE:.1f} when copying the price of the day before:
+{1 - m.MAE / n.MAE:.0%} less error.</b> It beats that benchmark in every month of the year. It forecasts the 24 hourly prices of the next day,
+using only what is known before the auction closes at noon the day before.</p>
+{results}
+<p><i>Hour ranking</i> is the average daily rank correlation between predicted and actual hours: 1 means that the cheap and expensive hours
+of each day are in exactly the right order. This is what a battery needs most.</p>
+<p>Three limits to keep in mind:</p>
+<ul><li>Errors rise when prices rise: {early.min():.0f} to {early.max():.0f} EUR/MWh from January to August, {late.min():.0f} to {late.max():.0f} from September to December.</li>
+<li>Extreme days are missed. The worst one, {worst.index[0].day} {worst.index[0]:%B}, is off by {worst.iloc[0]:.0f} EUR/MWh on average.</li>
+<li>Hours at or below zero are still off by {m.MAE_neg_price:.0f} EUR/MWh.</li></ul>
+<h2>Results in 2026</h2>
+<p>The whole year is replayed as in real life: every week, the price model is retrained on earlier days only, then predicts the next seven days one
+day ahead, with weather forecasts issued 48 h ahead.</p>
+<figure><figcaption>The model beats the benchmark every month, but its error nearly doubles in autumn</figcaption><img src="{img('error_by_month')}"></figure>
+<p>Prices themselves rose from {d.loc['2026-01':'2026-08', 'actual'].mean():.0f} EUR/MWh on average in January–August to {d.loc['2026-09':, 'actual'].mean():.0f} in September–December.
+Gas nearly tripled over a year, nuclear output was lower than in autumn 2025, and windless days created spikes.</p>
+<h2>How it works</h2>
+<figure><img src="{img('model_diagram')}"></figure>
+<figure><figcaption>The most expensive week: the shape is right, the peaks are underestimated</figcaption><img src="{img('example_week')}"></figure>
+<h2>What makes the difference</h2>
+<p>Every choice below was made on July 2024 – December 2025. The year 2026 was kept aside to score the chosen price model.</p>
+<figure><figcaption>Effect of adding one group of variables to the 20 basic ones</figcaption><img src="{img('variable_blocks')}"></figure>
+<p>Blue bars are clear gains; grey ones are too uncertain to conclude. Raw weather no longer helps once the other groups are in: wind and sun already come through step 1.
+Planned nuclear outages were also tested and brought nothing measurable.</p>
+{models}
+<p>Long history helps, and even the 2021–2022 crisis is worth keeping. Once trained, the model relies mostly on past prices; the other groups correct them.</p>
+<div class="side">{history}{groups}</div>
+<p>Wind output is the other large gain. Reading the wind at 100 m near the real wind farms, instead of at 10 m in each prefecture, cuts the wind error from
+19.2% to 15.2% of mean output in 2026. It lowers the price error by 0.6 EUR/MWh on the selection period.</p>
+<h2>Variables of the price model</h2>
+{variables}
+<h2>Data</h2>
+{sources}
+<p>Two errors in the public data had to be corrected:</p>
+<ul><li>From 15 September 2023 to 1 April 2024, and on some days of summer 2023, ENTSO-E published French solar and wind output one hour late. The solar day was visibly
+off from the sun; wind was confirmed with RTE's éCO2mix data.</li>
+<li>The registry dates small rooftop panels too early. It overstated solar capacity by about 90% in early 2015, hence the scaling to RTE's official level.</li></ul>
+<h2>Limits and next steps</h2>
+<ul><li>Before February 2024 there is no archive of weather forecasts, so the models learn from observed weather, which is more accurate than what is available live.</li>
+<li>Two or three days ahead, the load forecast is not published yet: these forecasts are only indicative.</li>
+<li>The CO2 price, hydro reservoirs and the wind of neighbouring countries are not included.</li>
+<li>Since October 2025 the market is priced every 15 minutes. The model predicts the hourly average, while quarter-hours of the same hour differ by 23 EUR/MWh on average.</li>
+<li>Planned: 15-minute step, solar and wind models for neighbouring countries, then battery simulation.</li></ul>
+</html>"""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        f = Path(tmp) / "report.html"
+        f.write_text(page, encoding="utf-8")
+        browser("--no-pdf-header-footer", f"--print-to-pdf={OUT}", f.as_uri())
+    print(OUT)
 
 
 if __name__ == "__main__":
-    build()
+    main()

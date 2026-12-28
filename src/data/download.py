@@ -1,7 +1,9 @@
-"""Télécharge toutes les données dans data/cache/ (reprend où il s'était arrêté).
+"""Downloads all model data into data/cache/ (resumes where it stopped).
 
-    python -m src.data.download [--start 2015-01-05] [--end AAAA-MM-JJ]
-                                [--freq 15min] [--nuclear] [--neighbours]
+    python -m src.data.download [--end YYYY-MM-DD]
+
+The first time, the free Open-Meteo quotas and ENTSO-E outages may spread it over several
+days. Afterwards, only missing days are requested.
 """
 import argparse
 import sys
@@ -9,7 +11,8 @@ import sys
 import pandas as pd
 import requests
 
-from src.data import loader
+from src.data import loader, wind_sites as ws
+from src.models import price, renewables as rn
 
 REGISTRY_URL = (
     "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/"
@@ -34,35 +37,31 @@ def download_registry() -> None:
 def main() -> int:
     yesterday = pd.Timestamp.now().normalize() - pd.Timedelta(days=1)
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--start", default="2015-01-05")
     ap.add_argument("--end", default=f"{yesterday:%Y-%m-%d}")
-    ap.add_argument("--freq", choices=loader.SUPPORTED_FREQS, default="1h")
-    ap.add_argument("--nuclear", action="store_true", help="ajoute le nucléaire (~20 min)")
-    ap.add_argument("--neighbours", action="store_true", help="ajoute les prix voisins (fuite)")
-    a = ap.parse_args()
+    end = ap.parse_args().end
 
     steps = {
-        "registre des installations": download_registry,
-        "parc officiel": loader.load_official_capacity,
-        "gaz TTF": lambda: loader.load_gas_price(a.start, a.end, a.freq),
-        "prix FR": lambda: loader.load_entsoe_data(a.start, a.end, a.freq),
-        "prévisions ENTSO-E": lambda: loader.load_entsoe_forecasts(a.start, a.end, a.freq),
-        "météo": lambda: loader.load_meteo_all(a.start, a.end),
+        "generation registry": download_registry,
+        "official capacity": loader.load_official_capacity,
+        "TTF gas": lambda: loader.load_gas_price(price.GAS_START, end),
+        "prices": lambda: loader.load_entsoe_data(price.GAS_START, end),
+        "load forecast": lambda: loader.load_entsoe_forecasts(price.GAS_START, end),
+        "solar and wind output": lambda: loader.load_renewable_generation(rn.HISTORY_START, end),
+        "nuclear output": lambda: loader.load_nuclear_features(price.GAS_START, end, outages=False),
+        "weather forecast": lambda: loader.load_meteo_all(loader.METEO_FC_START, end, source="forecast"),
+        "observed weather": lambda: loader.load_meteo_all(rn.HISTORY_START, rn.OBS_END_SOLAR),
+        "100 m wind forecast": lambda: ws.load_wind_sites(ws.WIND_FC_START, end, "forecast"),
+        "observed 100 m wind": lambda: ws.load_wind_sites(rn.HISTORY_START, rn.OBS_END_WIND, "observed"),
     }
-    if a.neighbours:
-        steps["prix voisins"] = lambda: loader.load_entsoe_neighbour_prices(a.start, a.end, a.freq)
-    if a.nuclear:
-        steps["nucléaire"] = lambda: loader.load_nuclear_features(a.start, a.end, a.freq)
-
     failed = []
     for name, step in steps.items():
         print(f"=== {name}", flush=True)
         try:
             step()
-        except Exception as exc:  # une source en panne ne bloque pas les autres
+        except Exception as exc:  # one failing source does not block the others
             failed.append(name)
             print(f"!!! {name} : {exc}", flush=True)
-    print("Terminé." if not failed else f"Incomplet, à relancer : {', '.join(failed)}")
+    print("Done." if not failed else f"Incomplete, run again: {', '.join(failed)}")
     return bool(failed)
 
 

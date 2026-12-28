@@ -1,13 +1,9 @@
-"""Vent à hauteur d'éolienne (100 m), relevé près des vrais parcs plutôt qu'aux préfectures.
+"""Wind at turbine height (100 m), taken near the real wind farms rather than at prefectures.
 
-Une quarantaine de points : les parcs terrestres du registre regroupés par proximité
-(k-means pondéré par la puissance) et chaque parc en mer à sa position réelle.
-
-    python -m src.data.wind_sites            # télécharge tout (reprend si interrompu)
+About forty points: onshore farms from the registry grouped by proximity (k-means weighted by
+capacity), and each offshore farm at its real position.
 """
 from __future__ import annotations
-
-import sys
 
 import numpy as np
 import pandas as pd
@@ -19,11 +15,11 @@ from src.data.cache import cached_series, to_paris_naive
 SITES_PATH = loader.DATA_DIR / "Geographie" / "wind_sites.csv"
 COMMUNES_PATH = loader.CACHE_DIR / "communes.parquet"
 WIND_VARS = ["wind_speed_100m", "wind_direction_100m", "wind_gusts_10m", "wind_speed_10m", "temperature_2m"]
-WIND_FC_START = "2024-02-18"  # début des prévisions archivées à 100 m
+WIND_FC_START = "2024-02-18"  # start of the archived 100 m forecasts
 N_ONSHORE = 36
 
-# Parcs en mer : le registre donne la commune de raccordement, pas l'emplacement.
-OFFSHORE = {  # code commune : (nom, latitude, longitude), positions approchées
+# Offshore farms: the registry gives the grid-connection municipality, not the location.
+OFFSHORE = {  # municipality code: (name, latitude, longitude), approximate positions
     "44184": ("Guérande", 47.16, -2.60), "76259": ("Fécamp", 49.89, 0.23),
     "22054": ("Saint-Brieuc", 48.85, -2.53), "85012": ("Yeu-Noirmoutier", 46.90, -2.48),
     "76618": ("Dieppe-Le Tréport", 50.14, 1.12),
@@ -43,7 +39,7 @@ def _communes() -> pd.DataFrame:
 
 
 def wind_farms() -> pd.DataFrame:
-    """Un parc par ligne : 'mw, date, lat, lon, offshore'."""
+    """One farm per row: 'mw, date, lat, lon, offshore'."""
     d = pd.read_csv(loader.REGISTRY_PATH, sep=";", low_memory=False, dtype={"codeinseecommune": str},
                     usecols=["filiere", "puismaxinstallee", "codeinseecommune", "codetechnologie",
                              "datemiseenservice_date"])
@@ -55,9 +51,9 @@ def wind_farms() -> pd.DataFrame:
     }).merge(_communes(), on="commune", how="inner")
     for code, (_, lat, lon) in OFFSHORE.items():
         out.loc[out["offshore"] & (out["commune"] == code), ["lat", "lon"]] = lat, lon
-    # Outre-mer et Corse : hors du réseau métropolitain, donc hors du prix français.
+    # Overseas and Corsica: outside the mainland grid, hence outside the French price.
     out = out[~out["commune"].str.startswith(("97", "98", "2A", "2B"))]
-    # Sans date (400 MW, surtout anciens) : considérés en service depuis le début.
+    # No date (400 MW, mostly old): considered in service from the start.
     out["date"] = out["date"].fillna(pd.Timestamp("2000-01-01"))
     return out[out["mw"] > 0].reset_index(drop=True)
 
@@ -67,7 +63,7 @@ def _xy(lat, lon) -> np.ndarray:
 
 
 def sites() -> pd.DataFrame:
-    """Points de vent, 'site, lat, lon, offshore'. Figés dans un fichier : ne bougent plus."""
+    """Wind points, 'site, lat, lon, offshore'. Frozen in a file: they no longer move."""
     if not SITES_PATH.exists():
         from sklearn.cluster import KMeans
         f = wind_farms()
@@ -84,10 +80,10 @@ def sites() -> pd.DataFrame:
 
 
 def site_capacity() -> pd.DataFrame:
-    """Puissance cumulée (MW, registre) par site : index = date de mise en service."""
+    """Cumulative capacity (MW, registry) per point: index = commissioning date."""
     f, s = wind_farms(), sites()
     d2 = ((_xy(f["lat"], f["lon"])[:, None, :] - _xy(s["lat"], s["lon"])[None]) ** 2).sum(axis=2)
-    # Un parc en mer va à un point en mer, un parc à terre à un point à terre.
+    # An offshore farm goes to an offshore point, an onshore farm to an onshore point.
     fixed = f["offshore"].to_numpy() & f["commune"].isin(OFFSHORE).to_numpy()
     d2 = np.where(fixed[:, None] == (s["offshore"].to_numpy() == 1)[None], d2, np.inf)
     f["site"] = s["site"].to_numpy()[d2.argmin(axis=1)]
@@ -112,10 +108,10 @@ def load_site(site: str, lat: float, lon: float, start: str, end: str, source: s
         if hi > cutoff:
             chunks.append(loader._fetch_meteo("https://api.open-meteo.com/v1/forecast", lat, lon,
                                               max(lo, cutoff + day), hi, suffix, variables=WIND_VARS))
-        print(f"[vent {source}] {site} : {s} -> {e} téléchargé", flush=True)
+        print(f"[wind {source}] {site}: {s} -> {e} downloaded", flush=True)
         df = pd.concat(chunks).set_index("time").sort_index().asfreq("h")
-        df["wind_gusts_10m"] = df["wind_gusts_10m"].shift(-1)  # rafale max de l'heure PRÉCÉDENTE
-        # Direction -> composantes, sinon la moyenne au changement d'heure n'a pas de sens.
+        df["wind_gusts_10m"] = df["wind_gusts_10m"].shift(-1)  # max gust of the PREVIOUS hour
+        # Direction -> components, otherwise averaging at the clock change makes no sense.
         rad = np.radians(df.pop("wind_direction_100m"))
         df["wind_u"], df["wind_v"] = np.sin(rad), np.cos(rad)
         return loader._clip_days(to_paris_naive(df.dropna(how="all").reset_index()), s, e)
@@ -125,15 +121,6 @@ def load_site(site: str, lat: float, lon: float, start: str, end: str, source: s
 
 
 def load_wind_sites(start: str, end: str, source: str) -> pd.DataFrame:
-    """Une ligne par (heure, site)."""
+    """One row per (hour, point)."""
     return pd.concat([load_site(r.site, r.lat, r.lon, start, end, source).assign(site=r.site)
                       for r in sites().itertuples()], ignore_index=True)
-
-
-if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
-    yesterday = f"{pd.Timestamp.now() - pd.Timedelta(days=1):%Y-%m-%d}"
-    load_wind_sites(WIND_FC_START, yesterday, "forecast")
-    # L'observé sert à l'historique et au recalage : inutile au-delà d'un an de période commune.
-    load_wind_sites("2015-01-05", "2025-06-30", "observed")
-    print("Terminé.")

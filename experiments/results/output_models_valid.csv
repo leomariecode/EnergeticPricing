@@ -1,4 +1,4 @@
-filiere,modele,depuis,prep,MAE_MW,nMAE_pct,RMSE_MW,biais_pct,corr,n,secs
+source,model,since,prep,MAE_MW,nMAE_pct,RMSE_MW,bias_pct,corr,n,secs
 solar,LightGBM,2016,,435.574,13.568,1010.485,7.98,0.982,13171,10.164
 solar,LightGBM,2018,,441.244,13.745,1003.583,7.479,0.981,13171,9.089
 solar,LightGBM,2021,,443.258,13.808,963.865,5.753,0.981,13171,7.264

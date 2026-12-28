@@ -1,28 +1,26 @@
-# Environnements virtuels
+# Virtual environments
 .venv/
-envEnergyPricing/
 
-# Secrets (clé ENTSO-E) — cf. .env.example
+# Secrets (ENTSO-E key), see .env.example
 .env
 
-# Données (volumineuses, non versionnées) sauf les référentiels géographiques
+# Data (large, not versioned) except geographic references
 data/*
 !data/Geographie/
 
-# Artefacts d'entraînement (modèles sérialisés)
-*.pkl
-results/models/
-experiments/_runs/
+# Hour-by-hour predictions of the experiments, except the final replay used by the report
+experiments/results/*.parquet
+!experiments/results/final_backtest_2026.parquet
 
 # Python
 __pycache__/
 *.py[cod]
 .ipynb_checkpoints/
+.pytest_cache/
 
 # macOS / IDE
 .DS_Store
 .vscode/
 
-# Logs de run
+# Logs
 *.log
-*.log.err

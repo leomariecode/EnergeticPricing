@@ -8,7 +8,7 @@ NOW = pd.Timestamp("2026-06-15 10:00")
 
 
 class Source:
-    """Fausse API : sert l'horaire jusqu'à `available`, et note les appels."""
+    """Fake API: serves hourly data up to `available`, and records the calls."""
 
     def __init__(self, available):
         self.available, self.calls, self.value = pd.Timestamp(available), [], 1.0
@@ -23,9 +23,9 @@ def test_cache_partial_day_is_refetched(tmp_path):
     src = Source("2026-06-15 23:00")
     get = lambda: cached_series(tmp_path, "k", "2026-06-01", "2026-06-16", src, 2, now=NOW)
     assert get()["time"].max() == pd.Timestamp("2026-06-15 23:00")
-    src.available = pd.Timestamp("2026-06-16 23:00")  # le prix de demain est publié
+    src.available = pd.Timestamp("2026-06-16 23:00")  # tomorrow's price is published
     assert get()["time"].max() == pd.Timestamp("2026-06-16 23:00")
-    assert src.calls[1] == ("2026-06-14", "2026-06-16")  # seule la fin est redemandée
+    assert src.calls[1] == ("2026-06-14", "2026-06-16")  # only the end is requested again
 
 
 def test_cache_settled_range_is_not_refetched(tmp_path):
@@ -54,7 +54,7 @@ def test_cache_ttl_and_failed_fetch(tmp_path):
     out = cached_series(*args, src, 7, ttl, now=NOW + pd.Timedelta(hours=4))
     assert (out["x"] == 2.0).all()
     out = cached_series(*args, lambda s, e: pd.DataFrame(), 7, ttl, now=NOW + pd.Timedelta(days=1))
-    assert len(out) == 8 * 24  # une API vide n'efface rien
+    assert len(out) == 8 * 24  # an empty API erases nothing
 
 
 def test_paris_time_handles_dst():
@@ -64,7 +64,7 @@ def test_paris_time_handles_dst():
     out = to_paris_naive(utc).set_index("time")["x"]
     assert out[pd.Timestamp("2024-01-15 13:00")] == 1.0
     assert out[pd.Timestamp("2024-07-15 14:00")] == 2.0
-    assert out[pd.Timestamp("2024-10-27 02:00")] == 15.0  # heure doublée : moyenne
+    assert out[pd.Timestamp("2024-10-27 02:00")] == 15.0  # doubled hour: averaged
 
 
 def test_capacity_does_not_leak_between_departments(tmp_path, monkeypatch):
@@ -84,8 +84,8 @@ def test_radiation_is_labelled_by_hour_start(tmp_path, monkeypatch):
     def fake(url, lat, lon, start, end):
         t = pd.date_range(start, end + pd.Timedelta(hours=23), freq="h", tz="UTC")
         df = pd.DataFrame({c: 0.0 for c in loader.METEO_VARS}, index=range(len(t)))
-        df["shortwave_radiation"] = (t.hour == 12).astype(float)  # moyenne 11h-12h UTC
-        df["temperature_2m"] = (t.hour == 12).astype(float)       # instantané à 12h UTC
+        df["shortwave_radiation"] = (t.hour == 12).astype(float)  # mean over 11:00-12:00 UTC
+        df["temperature_2m"] = (t.hour == 12).astype(float)       # instantaneous at 12:00 UTC
         return df.assign(time=t)
 
     monkeypatch.setattr(loader, "METEO_CACHE_DIR", tmp_path)
@@ -116,9 +116,9 @@ def test_cache_chunks_leave_no_gap(tmp_path):
 
 def test_generation_handles_changing_monthly_format(monkeypatch):
     def fake(method, zone, start, end, psr_type):
-        assert end <= start + pd.Timedelta(days=28, hours=1)  # sinon entsoe-py redécoupe
+        assert end <= start + pd.Timedelta(days=28, hours=1)  # otherwise entsoe-py splits again
         t = pd.date_range(start, end, freq="h", inclusive="left")
-        if start.month == 2:  # ce mois-là, colonnes doubles, consommation en premier
+        if start.month == 2:  # that month, two columns, consumption first
             return pd.DataFrame({("Wind", "Actual Consumption"): 1.0,
                                  ("Wind", "Actual Aggregated"): 5.0}, index=t)
         return pd.DataFrame({"Wind": 5.0}, index=t)
@@ -159,4 +159,4 @@ def test_capacity_is_scaled_to_the_official_level(monkeypatch):
     out = loader._attach_installed_capacity(m)
     total = out.groupby("time")["solar_capacity"].sum()
     assert total.iloc[0] == 100 and abs(total.iloc[1] - 125) < 0.5 and total.iloc[2] == 150
-    assert total.iloc[3] == 300 * 0.75  # au-delà du dernier niveau officiel : facteur constant
+    assert total.iloc[3] == 300 * 0.75  # after the last official level: constant ratio

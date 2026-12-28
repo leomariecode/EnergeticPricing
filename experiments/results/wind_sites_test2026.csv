@@ -1,3 +1,3 @@
-variante,modele,poids,MAE_MW,nMAE_pct,RMSE_MW,biais_pct,corr,n
-ancien,LightGBM,30.0,1093.176,19.189,1464.102,6.164,0.942,8590
+variant,model,weight,MAE_MW,nMAE_pct,RMSE_MW,bias_pct,corr,n
+old,LightGBM,30.0,1093.176,19.189,1464.102,6.164,0.942,8590
 sites,LightGBM,30.0,866.109,15.203,1226.332,-1.969,0.956,8590

@@ -1,4 +1,4 @@
-filiere,modele,MAE_MW,nMAE_pct,RMSE_MW,biais_pct,corr,n
+source,model,MAE_MW,nMAE_pct,RMSE_MW,bias_pct,corr,n
 solar,RandomForest:2016:mr,509.611,12.343,1068.347,0.448,0.982,8590
 wind,LightGBM:2016:mr:30,1094.809,19.218,1461.298,6.192,0.942,8590
 solar,LightGBM:2023:,621.093,15.043,1270.526,9.152,0.981,8590

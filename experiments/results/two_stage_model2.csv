@@ -1,8 +1,0 @@
-modele,MAE,RMSE,R2,rang_jour,biais_prix_neg,n,n_var,secs
-Naïf : prix de la veille,25.371,38.649,0.679,0.777,9.978,21740,,
-"A. météo brute, sans production",19.492,27.675,0.836,0.871,7.172,21766,496.0,374.646
-B. + production par formule,19.359,27.546,0.837,0.876,6.764,21766,502.0,275.662
-C. + production par ML (2 modèles),18.905,27.014,0.843,0.879,6.371,21766,502.0,282.304
-"D. comme C, météo par région",19.43,27.625,0.836,0.879,6.829,21766,87.0,60.041
-"E. comme C, sans météo brute",19.721,28.007,0.832,0.875,7.393,21766,22.0,23.64
-"F. comme C, météo OBSERVÉE (triche)",18.813,27.054,0.843,0.882,6.279,21766,502.0,285.419

@@ -1,13 +1,13 @@
-# Python 3.12. Versions testées ; les dépendances transitives sont résolues par pip.
+# Python 3.12. Tested versions; transitive dependencies are resolved by pip.
 
-# Données / calcul
+# Data / computing
 numpy==2.5.5
 pandas==3.1.2
 pyarrow==27.0.0
 scikit-learn==1.10.0
 holidays==0.111
 
-# Sources externes (Open-Meteo, ENTSO-E, Yahoo Finance)
+# External sources (Open-Meteo, ENTSO-E, Yahoo Finance)
 requests==2.34.2
 entsoe-py==1.0.0
 yfinance==1.9.0
@@ -15,13 +15,11 @@ curl_cffi==0.17.1
 certifi==2026.11.20
 python-dotenv==1.2.5
 
-# Modèles
+# Models
 lightgbm==4.7.0
-xgboost==3.5.0  # comparatifs (experiments) seulement
-joblib==1.6.0
+xgboost==3.5.0
 
-# Figures, rapport, notebook, tests
+# Figures, notebook, tests
 matplotlib==3.11.2
-reportlab==5.2.0
 ipykernel==7.4.0
 pytest==9.2.0
