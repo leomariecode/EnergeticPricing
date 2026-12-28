@@ -1,0 +1,5 @@
+config,MAE,RMSE,biais,R2,rang_jour,MAE_prix_neg,n,ecart_MAE,incertitude
+LightGBM&LightGBM_L1&XGBoost:2017:prix:base+hier+gaz2+prix2+parc+nuc:W,19.305,29.211,-0.876,0.885,0.916,18.149,8591,-5.195,0.752
+LightGBM:2017:prix:base:M,24.5,34.202,-4.262,0.842,0.905,21.288,8591,0.0,0.0
+veille,31.556,49.052,0.274,0.675,0.789,22.079,8566,7.131,1.349
+semaine,47.75,69.434,-0.53,0.341,0.812,33.714,8566,23.287,3.174

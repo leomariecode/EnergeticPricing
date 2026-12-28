@@ -4,29 +4,27 @@ Machine-learning model that forecasts the 24 hourly prices of the French day-ahe
 
 ## Results
 
-Two consecutive LightGBM models: weather + installed capacity → **wind and solar output**, then output + load forecast + gas + past prices + weather → **price**.
+Two consecutive models: weather + installed capacity → **wind and solar output**, then output + load forecast + gas + past prices + nuclear output → **price**.
 
-Walk-forward backtest, Jul 2024 – Dec 2026, hourly. Both models are retrained every month on past data only. Weather inputs are the **forecasts issued 48 h ahead**, not the weather that actually occurred.
+Walk-forward backtest, hourly, trained on past data only, with the **weather forecasts issued 48 h ahead**. Everything was chosen on Jul 2024 – Dec 2025; 2026 was only used to score the chosen price model.
 
-| Price model | MAE (EUR/MWh) | R² |
-|---|---|---|
-| Naive: same hour D-1 | 25.4 | 0.68 |
-| No renewable output estimate | 19.5 | 0.84 |
-| + output from a physical formula | 19.4 | 0.84 |
-| **+ output from the ML model (main)** | **18.9 (−25% vs naive)** | **0.84** |
-| Same, with observed weather *(not achievable live)* | 18.8 | 0.84 |
+| Price model | MAE Jul 2024 – Dec 2025 | MAE 2026 | R² 2026 |
+|---|---|---|---|
+| Naive: same hour D-1 | 21.4 | 31.6 | 0.68 |
+| LightGBM, 22 base variables | 16.0 | 24.5 | 0.84 |
+| **Average of 2 LightGBM + XGBoost, richer variables, weekly retraining** | **12.7** (monthly) | **19.3 (−39% vs naive)** | **0.89** |
 
-| Output model | Mean absolute error, % of mean output | Correlation |
-|---|---|---|
-| Solar | 14.7% | 0.98 |
-| Wind | 22.0% | 0.93 |
+| Output model (2026) | Mean absolute error, % of mean output |
+|---|---|
+| Solar | 12.3% |
+| Wind | 15.2% (19.3% with 10 m wind per département) |
 
-- The gain of the two-stage model over the single-stage one is small but significant: 0.56 EUR/MWh (95% interval 0.24–0.88, weekly bootstrap).
-- These scores predate the December 27 capacity fix (see Data) and will be recomputed.
-- Errors grew sharply in H2 2026 (MAE 29.6), as did those of the naive benchmark (37.1).
-- Hours at or below 0 EUR (7.4% of the test) are still over-forecast by 6.4 EUR/MWh on average.
+- Biggest gains: change in load, wind and solar since the previous day, detailed D-1 prices, 100 m wind near the real wind farms, history back to October 2017.
+- No measurable gain once these are in: raw weather, planned nuclear outages.
+- Errors roughly doubled in late 2026 (MAE 25–30 in Sep–Dec) as gas and power prices rose; the naive benchmark reaches 38–48.
+- **`EnergyMarket` and the notebook still use the previous models**; the ones above are being integrated.
 
-Reproduce with `python experiments/run_two_stage.py`. The [PDF report](reports/EnergeticPricing_report.pdf) and `experiments/run_ablations.py` outputs dated October 2026 **predate the December 2026 pipeline fixes** and are kept for history only.
+Reproduce with `experiments/run_price_models.py` (configurations in `experiments/results/price_models_*.csv`). The [PDF report](reports/EnergeticPricing_report.pdf), `run_two_stage.py` results and `run_ablations.py` outputs **predate these changes** and are kept for history only.
 
 ## Data
 
@@ -37,7 +35,8 @@ Reproduce with `python experiments/run_two_stage.py`. The [PDF report](reports/E
 | [ODRE national registry](https://odre.opendatasoft.com/explore/dataset/registre-national-installation-production-stockage-electricite-agrege/) | Solar and wind capacity per département with commissioning dates |
 | [RTE installed capacity](https://odre.opendatasoft.com/explore/dataset/parc-regional-annuel-prod-eolien-solaire/) | Official yearly level per region. The registry is scaled to it: it backdates small rooftop solar and overstated 2015 solar capacity by about 90% |
 | Yahoo Finance (`TTF=F`) | TTF gas front-month, lagged 2 days |
-| ENTSO-E (nuclear) | Actual nuclear output (D-2) and planned unavailability messages (tested, not retained) |
+| ENTSO-E (wind, solar output) | Training target of the output model. Published one hour late from 15 Sep 2023 to 1 Apr 2024 and on some summer 2023 days: corrected in the loader |
+| ENTSO-E (nuclear) | Actual nuclear output (D-2) and planned unavailability messages (outages tested, not retained) |
 | INSEE, `holidays` | Population per département, French public holidays |
 
 ## Methodology
@@ -61,6 +60,8 @@ src/
 experiments/
   run_ablations.py            full ablation: feature blocks × models + naive benchmarks
   run_output_models.py        model, history length and corrections for wind and solar output
+  run_wind_sites.py           100 m wind near wind farms vs 10 m wind per département
+  run_price_models.py         variables, history, model and retraining for the price
   run_two_stage.py            walk-forward backtest of the two consecutive models
   results/                    metrics per fold, last-fold predictions, feature importances
 reports/
