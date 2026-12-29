@@ -1,6 +1,6 @@
 """Replays 2026 with the shipped program (EnergyMarket), exactly as in real life.
 
-Writes the hourly predictions, the scores and the share of each group of variables used by
+Writes the predictions (hours and quarter-hours), the scores and the share of each group of variables used by
 the report (reports/build_report.py).
 
     python -u experiments/run_final_backtest.py
@@ -26,7 +26,12 @@ OUT = ROOT / "experiments" / "results"
 def main():
     market = EnergyMarket()
     market.initialize(END)
-    d = market.backtest(START, END, plot=False)
+    q = market.backtest(START, END, plot=False)
+    q["day_before"] = market.quarters["price"].reindex(q.index - pd.Timedelta(days=1)).set_axis(q.index)
+    q.to_parquet(OUT / "final_backtest_2026_15min.parquet")
+    # The mean of the four quarter-hours is exactly the hourly forecast.
+    d = pd.DataFrame({"predicted": q["predicted"].groupby(q.index.floor("h")).mean()})
+    d["actual"] = market.series["price"].reindex(d.index)
     d["day_before"] = market.features["price_lag_1d"].reindex(d.index)
     d.to_parquet(OUT / "final_backtest_2026.parquet")
     scores = pd.DataFrame({c: price.scores(d["actual"], d[c]) for c in ("predicted", "day_before")}).T

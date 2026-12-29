@@ -25,6 +25,7 @@ from build_diagram import FIG, browser
 RES = ROOT / "experiments" / "results"
 OUT = ROOT / "reports" / "EnergeticPricing_report.pdf"
 BLUE, ORANGE, GRAY, INK, INK2, GRID = "#257de0", "#f47230", "#a9a9a9", "#191919", "#666666", "#e6e6e6"
+DAY = "2026-11-05"  # typical day: error and gain close to the median of Jul - Dec 2026
 WEEK = ("2026-11-30", "2026-12-06")  # contains the highest prices of the year
 
 plt.rcParams.update({
@@ -85,6 +86,21 @@ def figure_blocks(valid):
     save(fig, "variable_blocks")
 
 
+def figure_quarters(q):
+    w = q.loc[DAY]
+    fig, ax = plt.subplots(figsize=(8.2, 3))
+    hourly = w["predicted"].groupby(w.index.floor("h")).transform("mean")
+    ax.step(w.index, hourly, where="post", color=GRAY, lw=1.4, label="Predicted, hourly")
+    ax.step(w.index, w["actual"], where="post", color=INK, lw=1.8, label="Actual")
+    ax.step(w.index, w["predicted"], where="post", color=BLUE, lw=1.8, label="Predicted, every 15 minutes")
+    ax.xaxis.set_major_locator(mdates.HourLocator(byhour=range(0, 24, 3)))
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+    ax.set_xlim(w.index[0], w.index[-1])
+    ax.set_ylabel("EUR/MWh")
+    ax.legend(loc="upper left", ncols=3, bbox_to_anchor=(0, 1.16))
+    save(fig, "example_day")
+
+
 def table(rows, head, align="") -> str:
     cell = lambda t, r: f"<{t}>" + f"</{t}><{t}>".join(str(c) for c in r) + f"</{t}>"
     return (f'<table class="{align}"><thead><tr>{cell("th", head)}</tr></thead><tbody>'
@@ -117,7 +133,12 @@ def main():
     share = pd.read_csv(RES / "variable_groups.csv", index_col=0)["share"]
     m, n = s.loc["predicted"], s.loc["day_before"]
     FIG.mkdir(parents=True, exist_ok=True)
-    build_diagram.main(m.MAE)
+    q = pd.read_parquet(RES / "final_backtest_2026_15min.parquet")
+    q_final = pd.read_csv(RES / "quarter_2026.csv", index_col="method")
+    q_select = pd.read_csv(RES / "quarter_select.csv", index_col="method")
+    chosen = "lgbm_2_no_neighbours"
+    build_diagram.main(m.MAE, q_final.loc[chosen, "MAE"], q_final.loc["flat", "MAE"])
+    figure_quarters(q)
     months = figure_months(d)
     figure_week(d)
     figure_blocks(valid)
@@ -148,6 +169,11 @@ def main():
         ("Without neighbours, 37 variables", "today"), ("Wind and solar of the four countries", "wind_solar"),
         ("Residual load", "net"), ("Residual load, and its change since the day before (chosen, 45 variables)", "net+d1"))],
         ["Mean error, EUR/MWh", "Jul 2024 – Dec 2025", "2026"], "num")
+    quarters = table([[label, f"{q_select.loc[k, 'MAE']:.1f}", f"{q_final.loc[k, 'MAE']:.1f}" if k in q_final.index else "–"] for label, k in (
+        ("Same price as the day before", "yesterday"), ("Single model at 15 minutes, since October 2025", "direct since Oct 2025"),
+        ("Hourly forecast, repeated four times", "flat"), ("Hourly forecast + mean gap of the last 28 days", "mean gap over 28 days"),
+        ("Single model at 15 minutes, since 2017", "direct since 2017"), ("Hourly forecast + gap model (chosen)", chosen))],
+        ["Mean error per quarter-hour, EUR/MWh", "Jan – Jun 2026", "Jul – Dec 2026"], "num")
     countries = table([[name, *(f"{nb_output.loc[c, k]:.1f}%" for k in ("wind", "solar", "load"))] for c, name in (
         ("DE", "Germany"), ("GB", "Great Britain"), ("ES", "Spain"), ("IT", "Italy"))],
         ["Mean error in 2026, share of the mean", "Wind", "Solar", "Load"], "num")
@@ -176,7 +202,7 @@ def main():
 <h1>Forecasting the French day-ahead electricity price</h1>
 <p class="lead">EnergeticPricing · model report · data up to 25 December 2026</p>
 <p><b>In 2026 the model is wrong by {m.MAE:.1f} EUR/MWh on average, against {n.MAE:.1f} when copying the price of the day before:
-{1 - m.MAE / n.MAE:.0%} less error.</b> It beats that benchmark in every month of the year. It forecasts the 24 hourly prices of the next day,
+{1 - m.MAE / n.MAE:.0%} less error.</b> It beats that benchmark in every month of the year. It forecasts the hourly prices of the next day, then each quarter-hour,
 using only what is known before the auction closes at noon the day before.</p>
 {results}
 <p><i>Hour ranking</i> is the average daily rank correlation between predicted and actual hours: 1 means that the cheap and expensive hours
@@ -191,6 +217,13 @@ day ahead, with weather forecasts issued 48 h ahead.</p>
 <figure><figcaption>The model beats the benchmark every month, but its error rises in autumn</figcaption><img src="{img('error_by_month')}"></figure>
 <p>Prices themselves rose from {d.loc['2026-01':'2026-08', 'actual'].mean():.0f} EUR/MWh on average in January–August to {d.loc['2026-09':, 'actual'].mean():.0f} in September–December.
 Gas nearly tripled over a year, nuclear output was lower than in autumn 2025, and windless days created spikes.</p>
+<h2>Every 15 minutes</h2>
+<p>Since 1 October 2025 the auction sets a price for each quarter-hour. Prices often follow a sawtooth: they jump at the start of each hour and drift until the next.
+Fifteen months are too short to learn price levels again, so the hourly model is kept and a small third model learns only the gap between each quarter-hour and its hour.</p>
+{quarters}
+<p>Every method was compared on January – June. July – December was scored once, with the chosen one: its error is {q_final.loc['flat', 'MAE'] - q_final.loc[chosen, 'MAE']:.1f} EUR/MWh lower than
+repeating the hourly price, and it explains {q_final.loc[chosen, 'gap_R2']:.0%} of the variance within the hours. Most of the remaining error comes from the hourly level.</p>
+<figure><figcaption>{pd.Timestamp(DAY).day} {pd.Timestamp(DAY):%B %Y}, a typical day: part of the sawtooth is caught, the level is the main error</figcaption><img src="{img('example_day')}"></figure>
 <h2>How it works</h2>
 <figure><img src="{img('model_diagram')}"></figure>
 <figure><figcaption>The most expensive week: the shape is right, the peaks are underestimated</figcaption><img src="{img('example_week')}"></figure>
@@ -225,8 +258,9 @@ off from the sun; wind was confirmed with RTE's éCO2mix data.</li>
 <ul><li>Before February 2024 there is no archive of weather forecasts, so the models learn from observed weather, which is more accurate than what is available live.</li>
 <li>Two or three days ahead, the load forecast is not published yet: these forecasts are only indicative.</li>
 <li>The CO2 price, hydro reservoirs and planned outages in neighbouring countries are not included.</li>
-<li>Since October 2025 the market is priced every 15 minutes. The model predicts the hourly average, while quarter-hours of the same hour differ by 23 EUR/MWh on average.</li>
-<li>Planned: 15-minute step, then battery simulation.</li></ul>
+<li>Weather is hourly, so solar and wind are assumed to follow a straight line within each hour.</li>
+<li>The quarter-hour model has only seen one autumn before 2026; it should improve as history builds up.</li>
+<li>Planned: battery simulation.</li></ul>
 </html>"""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         f = Path(tmp) / "report.html"

@@ -1,8 +1,8 @@
 # EnergeticPricing: forecasting French day-ahead power prices
 
-Forecasts the 24 hourly prices of the French day-ahead auction for the next day, using only what is known before gate closure (D-1, 12:00).
+Forecasts the prices of the French day-ahead auction for the next day, every 15 minutes or every hour, using only what is known before gate closure (D-1, 12:00).
 
-**In 2026 the mean error is 17.2 EUR/MWh, against 31.6 when copying the price of the day before (−45%).** Full results: [PDF report](reports/EnergeticPricing_report.pdf).
+**In 2026 the mean error of the hourly price is 17.2 EUR/MWh, against 31.6 when copying the price of the day before (−45%).** Full results: [PDF report](reports/EnergeticPricing_report.pdf).
 
 ![How the model works](reports/figures/model_diagram.png)
 
@@ -14,6 +14,14 @@ Forecasts the 24 hourly prices of the French day-ahead auction for the next day,
 |---|---|---|---|
 | Same price as the day before | 31.6 | 0.68 | 0.79 |
 | **Our model** | **17.2** | **0.91** | **0.92** |
+
+Every 15 minutes (Jul – Dec 2026, a period with high prices, never used to choose the method):
+
+| Jul – Dec 2026 | Mean error (EUR/MWh) |
+|---|---|
+| Same price as the day before | 37.9 |
+| Hourly forecast repeated four times | 22.7 |
+| **Hourly forecast + quarter-hour model** | **21.1** |
 
 ![Error by month](reports/figures/error_by_month.png)
 
@@ -41,7 +49,8 @@ from src.market.market import EnergyMarket
 market = EnergyMarket()
 market.initialize()                          # downloads what is missing, estimates solar and wind
 market.learn()                               # trains the price model
-market.predict("2026-12-29")                 # past day, or up to D+3
+market.predict("2026-12-29")                 # 96 prices; past day, or up to D+3
+market.predict("2026-12-29", step="1h")      # 24 prices
 market.backtest("2026-11-01", "2026-11-30")  # replays a period
 ```
 
@@ -56,6 +65,7 @@ src/data/download.py       downloads everything in one command
 src/models/renewables.py   step 1: solar and wind output
 src/models/neighbours.py   step 1 for the neighbouring countries: residual load
 src/models/price.py        step 2: price
+src/models/quarter.py      step 3: quarter-hours within each hour
 src/market/market.py       EnergyMarket: load, learn, predict, backtest
 experiments/               comparisons behind each choice, and the 2026 replay
 reports/                   diagram and PDF report, with the scripts that build them
@@ -79,9 +89,9 @@ ENTSO-E's own wind and solar forecasts are deliberately not used: they may be pu
 
 ## Limits and next steps
 
-- Hourly prices only, whereas the market has been priced every 15 minutes since October 2025.
+- The market has only been priced every 15 minutes since October 2025: there is little history to learn from. Quarter-hour forecasts start in November 2025.
 - Not included yet: CO2 price, hydro reservoirs, planned outages abroad.
-- Planned: 15-minute step, then battery simulation.
+- Planned: battery simulation.
 
 ---
 Léo Marie

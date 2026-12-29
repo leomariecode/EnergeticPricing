@@ -217,9 +217,9 @@ def load_actual(country: str, start: str, end: str) -> pd.DataFrame:
     return _fix_first_quarter(d, country)
 
 
-def load_load_forecast(country: str, start: str, end: str) -> pd.DataFrame:
+def load_load_forecast(country: str, start: str, end: str, freq: str = "1h") -> pd.DataFrame:
     """Day-ahead load forecast of the grid operator, 'time, load_forecast' (MW). Not for GB: its
-    archive keeps updates made after the auction."""
+    archive keeps updates made after the auction. freq="15min": real quarter-hours since 2025."""
     def fetch(s, e):
         lo, hi = loader._bounds(s, e)
         x = loader._entsoe_query("query_load_forecast", country, start=lo, end=hi)
@@ -227,9 +227,9 @@ def load_load_forecast(country: str, start: str, end: str) -> pd.DataFrame:
         if x is None:
             return pd.DataFrame()
         x = x.iloc[:, 0] if isinstance(x, pd.DataFrame) else x
-        return loader._entsoe_frame(x.rename("load_forecast"), "1h", s, e).dropna()
+        return loader._entsoe_frame(x.rename("load_forecast"), freq, s, e).dropna()
 
-    return cached_series(CACHE / "load_forecast", country, start, end, fetch, loader.ENTSOE_SETTLE_DAYS,
+    return cached_series(CACHE / "load_forecast", country if freq == "1h" else f"{country}_{freq}", start, end, fetch, loader.ENTSOE_SETTLE_DAYS,
                          chunk_days=loader.ENTSOE_CHUNK_DAYS)
 
 

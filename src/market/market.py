@@ -1,11 +1,11 @@
-"""EnergyMarket: load the data, learn, forecast a day, measure the error."""
+"""EnergyMarket: load the data, learn, forecast a day every 15 minutes, measure the error."""
 from __future__ import annotations
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import pandas as pd
 
-from src.models import price
+from src.models import price, quarter
 
 # Weather forecasts degrade quickly, and the load forecast is only published for D+1.
 MAX_FORWARD_DAYS = 3
@@ -14,7 +14,7 @@ ACTUAL, PREDICTED = "#2a78d6", "#eb6834"
 
 
 class EnergyMarket:
-    """Hour-by-hour forecast of the French day-ahead price.
+    """Forecast of the French day-ahead price, every 15 minutes (step="1h" for hourly prices).
 
         market = EnergyMarket()
         market.initialize()            # data up to tomorrow
@@ -27,12 +27,14 @@ class EnergyMarket:
         self.series = None    # raw national series, one row per hour
         self.features = None  # variables of the price model
         self.model = None
+        self.quarters = None  # price and load forecast every 15 minutes
 
     # ------------------------------------------------------------------
     def initialize(self, end=None) -> None:
         """Downloads what is missing and estimates output, up to `end` (tomorrow by default)."""
         end = pd.Timestamp.now().normalize() + DAY if end is None else pd.Timestamp(end).normalize()
         self._use(price.load_series(f"{end:%Y-%m-%d}"))
+        self.quarters = self._fill_quarters(quarter.load_quarters(f"{end:%Y-%m-%d}"))
         print(f"[EnergyMarket] Data from {self.series.index.min():%Y-%m-%d} to {end:%Y-%m-%d}, "
               f"prices known until {self.last_priced_day:%Y-%m-%d}")
 
@@ -59,6 +61,13 @@ class EnergyMarket:
         s.loc[recent, nuclear] = s[nuclear].ffill()[recent]
         return s
 
+    @staticmethod
+    def _fill_quarters(q: pd.DataFrame) -> pd.DataFrame:
+        # Load not published yet: that of the week before, as for the hours.
+        missing = (q.index >= pd.Timestamp.now().normalize()) & q["load_forecast"].isna().to_numpy()
+        week_ago = q["load_forecast"].reindex(q.index - 7 * DAY).set_axis(q.index)
+        return q.assign(load_forecast=q["load_forecast"].where(~missing, week_ago))
+
     # ------------------------------------------------------------------
     def learn(self) -> None:
         """Trains the price model on all known prices."""
@@ -67,8 +76,10 @@ class EnergyMarket:
         print(f"[EnergyMarket] Training on prices from {price.GAS_START} to {self.last_priced_day:%Y-%m-%d}")
         self.model = price.PriceModel().fit(self.features, before=before)
 
-    def predict(self, date, plot: bool = True) -> pd.DataFrame:
+    def predict(self, date, plot: bool = True, step: str = "15min") -> pd.DataFrame:
         """Prices of one day: columns 'predicted' and 'actual' (NaN if not published yet).
+
+        step: "15min" (since 1 November 2025, one month after the market moved to it) or "1h".
 
         Past day: the model is retrained on earlier days only, as if we were the day before.
         More than one day after the last known prices, missing prices are replaced by their own
@@ -76,6 +87,7 @@ class EnergyMarket:
         """
         self._require_data()
         date = pd.Timestamp(date).normalize()
+        self._check_step(step, date)
         limit = pd.Timestamp.now().normalize() + MAX_FORWARD_DAYS * DAY
         if not pd.Timestamp(price.GAS_START) + 365 * DAY <= date <= limit:
             raise ValueError(f"Date out of range: one year of training is needed, and {limit:%Y-%m-%d} at most.")
@@ -99,18 +111,30 @@ class EnergyMarket:
                 features = price.add_features(series)
                 day += DAY
 
-        out = pd.DataFrame({"predicted": predicted, "actual": self._day(self.series, date)["price"]})
+        if step == "1h":
+            actual = self._day(self.series, date)["price"]
+        else:
+            t = quarter.add_features(self.quarters, self.features)
+            day = self._day(t, date)
+            gaps = quarter.GapModel().fit(t, before=date).predict(day)
+            predicted, actual = quarter.spread(predicted, day.index) + gaps, day["price"]
+        out = pd.DataFrame({"predicted": predicted, "actual": actual})
         self._report(out, f"Prices on {date:%Y-%m-%d}", plot, "%H:%M")
         return out
 
-    def backtest(self, start, end=None, plot: bool = True) -> pd.DataFrame:
+    def backtest(self, start, end=None, plot: bool = True, step: str = "15min") -> pd.DataFrame:
         """Replays a period as in real life: retrained every week on the past only."""
         self._require_data()
+        start = pd.Timestamp(start).normalize()
+        self._check_step(step, start)
         end = self.last_priced_day if end is None else pd.Timestamp(end).normalize()
-        predicted = price.walk_forward(self.features, pd.Timestamp(start).normalize(), end)
-        out = pd.DataFrame({"predicted": predicted, "actual": self.series["price"].reindex(predicted.index)})
-        naive = self.features["price_lag_1d"].reindex(out.index)
-        self._report(out, f"From {pd.Timestamp(start):%Y-%m-%d} to {end:%Y-%m-%d}", plot, "%d %b")
+        predicted, actual = price.walk_forward(self.features, start, end), self.series["price"]
+        if step == "15min":
+            gaps = quarter.walk_forward(quarter.add_features(self.quarters, self.features), start, end)
+            predicted, actual = quarter.spread(predicted, gaps.index) + gaps, self.quarters["price"]
+        out = pd.DataFrame({"predicted": predicted, "actual": actual.reindex(predicted.index)})
+        naive = actual.reindex(out.index - DAY).set_axis(out.index)
+        self._report(out, f"From {start:%Y-%m-%d} to {end:%Y-%m-%d}", plot, "%d %b")
         print(f"  Same price as the day before: mean error {(naive - out['actual']).abs().mean():.1f} EUR/MWh")
         return out
 
@@ -118,6 +142,13 @@ class EnergyMarket:
     def _require_data(self):
         if self.features is None:
             raise RuntimeError("Call initialize() first.")
+
+    @staticmethod
+    def _check_step(step: str, date: pd.Timestamp) -> None:
+        if step not in ("15min", "1h"):
+            raise ValueError('step must be "15min" or "1h".')
+        if step == "15min" and date < quarter.FIRST_DAY:
+            raise ValueError(f'No quarter-hour forecast before {quarter.FIRST_DAY:%Y-%m-%d}: use step="1h".')
 
     @staticmethod
     def _day(df: pd.DataFrame, day: pd.Timestamp) -> pd.DataFrame:

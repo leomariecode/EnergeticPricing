@@ -12,7 +12,7 @@ import pandas as pd
 import requests
 
 from src.data import loader, neighbours, wind_sites as ws
-from src.models import price, renewables as rn
+from src.models import price, quarter, renewables as rn
 
 REGISTRY_URL = (
     "https://odre.opendatasoft.com/api/explore/v2.1/catalog/datasets/"
@@ -46,6 +46,7 @@ def main() -> int:
         "TTF gas": lambda: loader.load_gas_price(price.GAS_START, end),
         "prices": lambda: loader.load_entsoe_data(price.GAS_START, end),
         "load forecast": lambda: loader.load_entsoe_forecasts(price.GAS_START, end),
+        "quarter-hour prices and load": lambda: quarter.load_quarters(end),
         "solar and wind output": lambda: loader.load_renewable_generation(rn.HISTORY_START, end),
         "nuclear output": lambda: loader.load_nuclear_features(price.GAS_START, end, outages=False),
         "weather forecast": lambda: loader.load_meteo_all(loader.METEO_FC_START, end, source="forecast"),
