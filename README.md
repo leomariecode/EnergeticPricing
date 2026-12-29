@@ -56,14 +56,22 @@ market.backtest("2026-11-01", "2026-11-30")  # replays a period
 
 ## Website
 
-Forecast against actual price for a day, a month and the year, plus the year in 3D (D3.js and Three.js).
+**[energetic-pricing.onrender.com](https://energetic-pricing.onrender.com)**: forecast against actual price for a day, a month and the year, plus the year in 3D (D3.js and Three.js).
+
+It updates itself every day ([daily.yml](.github/workflows/daily.yml)):
+
+1. In the morning, GitHub Actions downloads the last days and forecasts tomorrow before the auction (12:00).
+2. In the afternoon, it adds the published prices.
+3. It pushes the result to the `live` branch, which Render serves.
+
+A stored forecast is never changed. Those made before the auction carry the time they were made; the others are marked as replayed. The raw data is kept in a private repository, `EnergeticPricing-data`. The workflow needs two secrets: `ENTSOE_API_KEY`, and `DATA_KEY` (SSH key of that repository).
+
+To run it on your computer (does not change the online site):
 
 ```bash
 python -m src.web.update                  # forecasts the missing days, adds the published prices
 python -m http.server 8000 -d site        # then open http://localhost:8000
 ```
-
-`site/data/` keeps one line per day. A stored forecast is never changed; those made before the auction carry the time they were made, the others are marked as replayed.
 
 ## Repository
 
@@ -80,6 +88,7 @@ src/models/quarter.py      step 3: quarter-hours within each hour
 src/market/market.py       EnergyMarket: load, learn, predict, backtest
 src/web/update.py          data of the website
 site/                      the website (static)
+.github/workflows/         daily update of the website
 experiments/               comparisons behind each choice, and the 2026 replay
 reports/                   diagram and PDF report, with the scripts that build them
 tests/                     includes checks that no future information is used
