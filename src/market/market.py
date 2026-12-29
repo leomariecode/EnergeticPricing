@@ -28,6 +28,7 @@ class EnergyMarket:
         self.features = None  # variables of the price model
         self.model = None
         self.quarters = None  # price and load forecast every 15 minutes
+        self.load_replaced = []  # days whose load forecast is not published yet
 
     # ------------------------------------------------------------------
     def initialize(self, end=None) -> None:
@@ -39,6 +40,9 @@ class EnergyMarket:
               f"prices known until {self.last_priced_day:%Y-%m-%d}")
 
     def _use(self, series: pd.DataFrame) -> None:
+        recent = series.index >= pd.Timestamp.now().normalize()
+        missing = series.index[recent & series["load_forecast"].isna().to_numpy()]
+        self.load_replaced = list(missing.normalize().unique())
         self.series = self._fill_missing(series)
         self.features = price.add_features(self.series)
         known = self.series["price"].last_valid_index()

@@ -1,0 +1,93 @@
+# Forecasts tomorrow before the auction (12:00 Paris), adds the prices once published, and pushes
+# the website to the "live" branch, which Render serves.
+#
+# Secrets: ENTSOE_API_KEY, and DATA_KEY (SSH key with write access to the private data repository).
+name: Daily forecast
+
+on:
+  schedule:  # UTC; Paris is one hour ahead in winter, two in summer. GitHub may start late.
+    - cron: "12 8 * * *"
+    - cron: "12 9 * * *"   # if the load forecast was not published at the first run
+    - cron: "52 9 * * *"
+    - cron: "12 12 * * *"  # prices
+    - cron: "12 15 * * *"  # prices, if published late
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily
+  cancel-in-progress: false
+
+env:
+  TZ: Europe/Paris
+  DATA_REPO: git@github.com:leomariecode/EnergeticPricing-data.git
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: live, path: live }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -r requirements.txt
+
+      # The stored data: from the last run, or from the private repository if GitHub dropped it.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/cache
+            data/ernergy_production
+          key: data-none
+          restore-keys: data-
+      - name: Data from the private repository, if needed
+        env: { DATA_KEY: "${{ secrets.DATA_KEY }}" }
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$DATA_KEY" > ~/.ssh/data && chmod 600 ~/.ssh/data
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/data -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          if [ ! -f data/cache/entsoe/prices_1h.parquet ] || ! ls data/ernergy_production/*.csv; then
+            git clone --depth 1 "$DATA_REPO" "$RUNNER_TEMP/stored"
+            cp -r "$RUNNER_TEMP/stored/cache" "$RUNNER_TEMP/stored/ernergy_production" data/
+          fi
+          # Without them the forecast would run on wrong inputs: stop here.
+          ls data/cache/entsoe/prices_1h.parquet data/cache/neighbours/history_era5.parquet data/ernergy_production/*.csv
+
+      - name: Forecast and prices
+        env: { ENTSOE_API_KEY: "${{ secrets.ENTSOE_API_KEY }}" }
+        run: |
+          mkdir -p site/data && cp live/data/*.json site/data/
+          python -m src.web.update
+
+      - name: Publish
+        run: |
+          cp -r site/. live/
+          cd live
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "Nothing new"; exit 0; fi
+          git commit -q -m "Update of $(date '+%Y-%m-%d %H:%M')"
+          git push
+
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            data/cache
+            data/ernergy_production
+          key: data-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # One copy a week is enough: after a loss, only a few days are downloaded again.
+      - name: Weekly copy to the private repository
+        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '12 15 * * *'
+        run: |
+          [ "$(date +%u)" = 7 ] || [ "${{ github.event_name }}" = workflow_dispatch ] || exit 0
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/data -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+          rm -rf "$RUNNER_TEMP/copy" && mkdir "$RUNNER_TEMP/copy" && cp -r data/cache data/ernergy_production "$RUNNER_TEMP/copy/"
+          cd "$RUNNER_TEMP/copy" && git init -q -b main && git add -A
+          git -c user.name=github-actions -c user.email=actions@users.noreply.github.com commit -q -m "Data of $(date +%F)"
+          git push -q --force "$DATA_REPO" main

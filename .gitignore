@@ -13,6 +13,9 @@ experiments/results/*.parquet
 !experiments/results/final_backtest_2026.parquet
 !experiments/results/final_backtest_2026_15min.parquet
 
+# Data of the website: on the "live" branch, updated every day
+site/data/
+
 # Python
 __pycache__/
 *.py[cod]

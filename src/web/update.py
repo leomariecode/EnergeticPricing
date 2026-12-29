@@ -17,11 +17,26 @@ import numpy as np
 import pandas as pd
 
 from src.market.market import EnergyMarket
+from src.models import quarter
 
 DAY = pd.Timedelta(days=1)
 SITE_DATA = Path("site") / "data"
 REPLAY = Path("experiments") / "results" / "final_backtest_2026_15min.parquet"
 RECENT_DAYS = 10  # prices published late are still added during this time
+# Load forecasts are due by 10:00. After this time, do without rather than miss the auction.
+LAST_CALL = pd.Timedelta(hours=10, minutes=30)
+
+
+def paris_now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Europe/Paris").tz_localize(None)
+
+
+def last_forecast(days: dict) -> str:
+    return max(k for k, d in days.items() if d["predicted"])
+
+
+def recent(now: pd.Timestamp) -> str:
+    return f"{now - RECENT_DAYS * DAY:%Y-%m-%d}"
 
 
 def read_days(folder: Path) -> dict:
@@ -69,30 +84,47 @@ def add_actual(days: dict, actual: pd.Series, since: str) -> None:
             d["actual"] = day_values(actual, pd.Timestamp(key)) or d["actual"]
 
 
-def update(market: EnergyMarket, days: dict, now: pd.Timestamp) -> None:
+def update(market: EnergyMarket, days: dict, clock=paris_now) -> None:
     """Forecasts every day missing up to tomorrow, then adds the published prices."""
+    now = clock()
     tomorrow = now.normalize() + DAY
-    first = pd.Timestamp(max(k for k, d in days.items() if d["predicted"])) + DAY
+    first = pd.Timestamp(last_forecast(days)) + DAY
     last_replayed = min(market.last_priced_day, tomorrow)
     if first <= last_replayed:
         add_forecast(days, market.backtest(first, last_replayed, plot=False)["predicted"])
     for day in pd.date_range(max(first, market.last_priced_day + DAY), tomorrow):
-        add_forecast(days, market.predict(day, plot=False)["predicted"], issued=now)
-    add_actual(days, market.quarters["price"], f"{now - RECENT_DAYS * DAY:%Y-%m-%d}")
+        if day in market.load_replaced and now < now.normalize() + LAST_CALL:
+            print(f"[web] {day:%Y-%m-%d}: load forecast not published yet, left to the next run")
+            break
+        predicted = market.predict(day, plot=False)["predicted"]
+        add_forecast(days, predicted, issued=clock())  # the time it is finished, not started
+    add_actual(days, market.quarters["price"], recent(now))
 
 
 def main() -> None:
-    now = pd.Timestamp.now(tz="Europe/Paris").tz_localize(None)
+    now = paris_now()
+    tomorrow = f"{now + DAY:%Y-%m-%d}"
     days = read_days(SITE_DATA)
-    market = EnergyMarket()
-    market.initialize()
-    if not days:
-        replay = pd.read_parquet(REPLAY)
-        add_forecast(days, replay["predicted"])
-        # The day before the first one, to compare with "same price as the day before".
-        days[f"{replay.index[0] - DAY:%Y-%m-%d}"] = {"issued": None, "predicted": None, "actual": None}
-    update(market, days, now)
-    write_days(SITE_DATA, days, now)
+    before = json.dumps(days)
+    if days and last_forecast(days) >= tomorrow:
+        if days[tomorrow]["actual"]:
+            print("[web] Forecast and prices of tomorrow already there: nothing to do")
+            return
+        # Only the prices are missing: no need for the model.
+        add_actual(days, quarter.load_quarters(tomorrow)["price"], recent(now))
+    else:
+        market = EnergyMarket()
+        market.initialize()
+        if not days:
+            replay = pd.read_parquet(REPLAY)
+            add_forecast(days, replay["predicted"])
+            # The day before the first one, to compare with "same price as the day before".
+            days[f"{replay.index[0] - DAY:%Y-%m-%d}"] = {"issued": None, "predicted": None, "actual": None}
+        update(market, days)
+    if json.dumps(days) == before:
+        print("[web] Nothing new")
+        return
+    write_days(SITE_DATA, days, paris_now())
     print(f"[web] {len(days)} days written to {SITE_DATA}, up to {max(days)}")
 
 
