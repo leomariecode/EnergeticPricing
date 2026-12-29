@@ -47,7 +47,7 @@ h1{font-size:38px;line-height:1.2;font-weight:650}
 .err{font-weight:650}
 .direct{display:flex;flex-direction:column;gap:12px}
 .direct .card{flex:1;padding:10px 20px;display:flex;flex-direction:column;justify-content:center}.direct h3{margin-bottom:2px}
-.chips{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.chips{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}
 .chip{border:1.5px solid #cfcfcf;border-radius:8px;padding:10px 14px}
 .chip b{font-weight:650}.chip i{font-style:normal;color:#666;display:block;font-size:17px;line-height:1.35}
 .trio{display:grid;grid-template-columns:1fr 1fr 1fr;gap:28px}
@@ -72,13 +72,16 @@ TEXT = dict(
     direct=[("Load forecast", "by RTE for the next day · ENTSO-E"), ("Past prices", "last 7 days · ENTSO-E"),
             ("TTF gas", "last known close, 2 days earlier · Yahoo Finance"), ("Nuclear output", "2 days earlier · ENTSO-E"),
             ("Installed capacity", "solar and wind · ODRE and RTE"), ("Calendar", "hour, day, weekends, public holidays")],
+    neighbours=("Neighbours' residual load, MW", "Load − wind − solar in Germany, Great Britain, Spain and Italy. "
+                "Wind and solar come from the same two models, trained for each country."),
     msun=("Solar LightGBM", "Learns from actual output since 2016.<br>Retrained every month."),
     mwind=("Wind LightGBM", "Learns from actual output since 2016.<br>Retrained every month."),
     osun=("Estimated solar, MW", "Error in 2026: 12.3%"), owind=("Estimated wind, MW", "Error in 2026: 15.2%"),
-    s2="Step 2 <span>· what price? First, 37 variables are built for each hour</span>",
+    s2="Step 2 <span>· what price? First, 45 variables are built for each hour</span>",
     chips=[("Supply and demand", 4, "load, wind, solar, and what is left to supply"),
            ("Since the day before", 4, "change from yesterday, same hour"),
            ("Hour to hour", 4, "fast ramps up and down"),
+           ("Neighbours", 8, "residual load of 4 countries, and its change from yesterday"),
            ("Past prices", 8, "same hour, mean, minimum, maximum"),
            ("Gas", 4, "level, and change over 1, 7 and 28 days"), ("Nuclear", 2, "level and one-week trend"),
            ("Installed capacity", 2, "solar and wind"), ("Calendar", 9, "hour, day, month, weekend or holiday")],
@@ -100,7 +103,7 @@ def html(mae: float) -> str:
     def box(c, kind):
         return f'<div class="card {kind}"><h3>{c[0]}</h3><div class="tag">{c[1]}</div></div>'
 
-    direct = "".join(f'<div class="card"><h3>{n}</h3><div class="tag">{s}</div></div>' for n, s in t["direct"])
+    direct = "".join(f'<div class="card"><h3>{n}</h3><div class="tag">{s}</div></div>' for n, s in t["direct"]) + box(t["neighbours"], "out")
     chips = "".join(f'<div class="chip"><b>{n}</b> ({k})<i>{s}</i></div>' for n, k, s in t["chips"])
     trio = "".join(box(m, "model") for m in t["trio"])
     colors = ("#fff", "#e9f2fd;border-color:#257de0", "#fdeee5;border-color:#f47230")
@@ -127,12 +130,12 @@ def html(mae: float) -> str:
 <div class="legend">{legend}</div>"""
 
 
-def main(mae: float = 19.4) -> None:
+def main(mae: float = 17.2) -> None:
     FIG.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         page = Path(tmp) / "diagram.html"
         page.write_text(html(mae), encoding="utf-8")
-        browser("--force-device-scale-factor=1.5", "--window-size=1600,1530",
+        browser("--force-device-scale-factor=1.5", "--window-size=1600,1695",
                 f"--screenshot={FIG / 'model_diagram.png'}", page.as_uri())
 
 

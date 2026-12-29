@@ -11,7 +11,7 @@ import sys
 import pandas as pd
 import requests
 
-from src.data import loader, wind_sites as ws
+from src.data import loader, neighbours, wind_sites as ws
 from src.models import price, renewables as rn
 
 REGISTRY_URL = (
@@ -52,6 +52,7 @@ def main() -> int:
         "observed weather": lambda: loader.load_meteo_all(rn.HISTORY_START, rn.OBS_END_SOLAR),
         "100 m wind forecast": lambda: ws.load_wind_sites(ws.WIND_FC_START, end, "forecast"),
         "observed 100 m wind": lambda: ws.load_wind_sites(rn.HISTORY_START, rn.OBS_END_WIND, "observed"),
+        "neighbouring countries": lambda: neighbours.download(end),
     }
     failed = []
     for name, step in steps.items():

@@ -2,7 +2,7 @@
 
 Forecasts the 24 hourly prices of the French day-ahead auction for the next day, using only what is known before gate closure (D-1, 12:00).
 
-**In 2026 the mean error is 19.4 EUR/MWh, against 31.6 when copying the price of the day before (−39%).** Full results: [PDF report](reports/EnergeticPricing_report.pdf).
+**In 2026 the mean error is 17.2 EUR/MWh, against 31.6 when copying the price of the day before (−45%).** Full results: [PDF report](reports/EnergeticPricing_report.pdf).
 
 ![How the model works](reports/figures/model_diagram.png)
 
@@ -13,13 +13,14 @@ Forecasts the 24 hourly prices of the French day-ahead auction for the next day,
 | 2026 | Mean error (EUR/MWh) | R² | Ranking of the hours of a day |
 |---|---|---|---|
 | Same price as the day before | 31.6 | 0.68 | 0.79 |
-| **Our model** | **19.4** | **0.89** | **0.92** |
+| **Our model** | **17.2** | **0.91** | **0.92** |
 
 ![Error by month](reports/figures/error_by_month.png)
 
 - Solar output is estimated with a mean error of 12.3% of mean output, wind with 15.2%.
 - The biggest gains come from the change in load, wind and solar since the day before, detailed past prices, and 100 m wind near the real wind farms.
-- Errors nearly double in September–December 2026, when gas and prices soared. Extreme days and negative prices remain hard.
+- The residual load (load − wind − solar) of Germany, Great Britain, Spain and Italy lowers the 2026 error from 19.4 to 17.2. Their wind and solar are estimated with the same method as for France.
+- Errors are about 55% higher in September–December 2026 than before, when gas and prices soared. Extreme days and negative prices remain hard.
 
 ## Use it
 
@@ -49,9 +50,11 @@ market.backtest("2026-11-01", "2026-11-30")  # replays a period
 ```
 src/data/loader.py         prices, load, gas, nuclear, weather, installed capacity
 src/data/wind_sites.py     100 m wind at 41 points near the wind farms
+src/data/neighbours.py     weather, capacity, output and load of DE, GB, ES, IT
 src/data/cache.py          incremental cache: only missing days are downloaded
 src/data/download.py       downloads everything in one command
 src/models/renewables.py   step 1: solar and wind output
+src/models/neighbours.py   step 1 for the neighbouring countries: residual load
 src/models/price.py        step 2: price
 src/market/market.py       EnergyMarket: load, learn, predict, backtest
 experiments/               comparisons behind each choice, and the 2026 replay
@@ -65,18 +68,20 @@ To rebuild the report: `python experiments/run_final_backtest.py`, then `python 
 
 | Source | Content |
 |---|---|
-| [ENTSO-E](https://transparency.entsoe.eu) | Day-ahead price, RTE load forecast, actual solar, wind and nuclear output |
+| [ENTSO-E](https://transparency.entsoe.eu) | Day-ahead price, load forecasts (FR, DE, ES, IT), actual solar, wind and nuclear output |
 | [Open-Meteo](https://open-meteo.com) | Weather issued 48 h ahead, and observed weather (ERA5) before February 2024 |
 | [ODRE registry](https://odre.opendatasoft.com/explore/dataset/registre-national-installation-production-stockage-electricite-agrege/), [RTE capacity](https://odre.opendatasoft.com/explore/dataset/parc-regional-annuel-prod-eolien-solaire/) | Installed solar and wind capacity |
 | Yahoo Finance (`TTF=F`) | TTF gas price |
+| [energy-charts](https://energy-charts.info), [NESO](https://www.neso.energy/data-portal/historic-generation-mix) | Actual output of the neighbouring countries |
+| MaStR (DE), REPD (GB), Terna (IT), WRI and REE (ES) | Their installed capacity, see `experiments/build_neighbour_sites.py` |
 
 ENTSO-E's own wind and solar forecasts are deliberately not used: they may be published after the auction, and the goal is an independent forecast.
 
 ## Limits and next steps
 
 - Hourly prices only, whereas the market has been priced every 15 minutes since October 2025.
-- Not included yet: CO2 price, hydro reservoirs, wind and solar of neighbouring countries.
-- Planned: 15-minute step, neighbouring countries, then battery simulation.
+- Not included yet: CO2 price, hydro reservoirs, planned outages abroad.
+- Planned: 15-minute step, then battery simulation.
 
 ---
 Léo Marie

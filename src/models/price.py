@@ -1,6 +1,6 @@
-"""Model 2: estimated output + load + gas + past prices -> day-ahead price (EUR/MWh).
+"""Model 2: estimated output + load + neighbours + gas + past prices -> day-ahead price (EUR/MWh).
 
-Average of three models trained on the same 37 variables: LightGBM (squared error),
+Average of three models trained on the same 45 variables: LightGBM (squared error),
 LightGBM (absolute error) and XGBoost. Everything that goes in is known before the auction
 at noon the day before.
 """
@@ -13,6 +13,8 @@ import pandas as pd
 import xgboost as xgb
 
 from src.data import loader
+from src.data.neighbours import COUNTRIES
+from src.models import neighbours
 from src.models.renewables import estimate_output
 
 GAS_START = "2017-10-23"  # first available gas price: start of training
@@ -30,6 +32,8 @@ FEATURES = {
     "Installed capacity": ["solar_capacity_total", "wind_capacity_total"],
     "Calendar": ["hour", "day_of_week", "month", "day_of_year", "is_weekend",
                    "hour_sin", "hour_cos", "month_sin", "month_cos"],
+    # Residual load (load - wind - solar) of Germany, Great Britain, Spain and Italy.
+    "Neighbours": [f"net_{c}{s}" for c in COUNTRIES for s in ("", "_d1")],
 }
 COLUMNS = [c for block in FEATURES.values() for c in block]
 
@@ -45,7 +49,7 @@ def load_series(end: str) -> pd.DataFrame:
     for s in (loader.load_entsoe_data(first, end), loader.load_entsoe_forecasts(first, end),
               loader.load_gas_price(first, end), loader.load_nuclear_features(GAS_START, end, outages=False)):
         d = d.join(s.set_index("time"))
-    return d
+    return d.join(neighbours.load_net(end)[[f"net_{c}" for c in COUNTRIES]])
 
 
 def add_features(d: pd.DataFrame) -> pd.DataFrame:
@@ -65,6 +69,8 @@ def add_features(d: pd.DataFrame) -> pd.DataFrame:
         t[f"{name}_grad"] = t[col].diff().where(consecutive)
         # The day-before price already contains the rest: only the change is new.
         t[f"{name}_d1"] = t[col] - ago(col, 1)
+    for c in COUNTRIES:
+        t[f"net_{c}_d1"] = t[f"net_{c}"] - ago(f"net_{c}", 1)
     for n in (1, 7, 28):
         t[f"gas_d{n}"] = t["gas_price"] - ago("gas_price", n)
 
@@ -107,16 +113,19 @@ class PriceModel:
 
     NAMES = ("LightGBM", "LightGBM_L1", "XGBoost")
 
+    def __init__(self, columns=None):
+        self.columns = list(columns or COLUMNS)
+
     def fit(self, features: pd.DataFrame, before) -> "PriceModel":
         self.before = pd.Timestamp(before)
         d = features[(features.index >= GAS_START) & (features.index < self.before) & features["price"].notna()]
         if d.empty:
             raise ValueError(f"No known price before {self.before:%Y-%m-%d}.")
-        self.models = {n: make(n).fit(d[COLUMNS], d["price"]) for n in self.NAMES}
+        self.models = {n: make(n).fit(d[self.columns], d["price"]) for n in self.NAMES}
         return self
 
     def predict(self, features: pd.DataFrame) -> pd.Series:
-        p = [m.predict(features[COLUMNS]) for m in self.models.values()]
+        p = [m.predict(features[self.columns]) for m in self.models.values()]
         return pd.Series(np.mean(p, axis=0), index=features.index, name="predicted")
 
     def importance(self) -> pd.Series:
@@ -124,11 +133,11 @@ class PriceModel:
         gain = 0
         for n in ("LightGBM", "LightGBM_L1"):
             g = self.models[n].booster_.feature_importance("gain")
-            gain = gain + pd.Series(g / g.sum(), index=COLUMNS) / 2
+            gain = gain + pd.Series(g / g.sum(), index=self.columns) / 2
         return pd.Series({b: gain[c].sum() for b, c in FEATURES.items()}).sort_values(ascending=False)
 
 
-def walk_forward(features: pd.DataFrame, start, end, every: str = "7D") -> pd.Series:
+def walk_forward(features: pd.DataFrame, start, end, every: str = "7D", columns=None) -> pd.Series:
     """Predicted prices from start to end, retrained every `every` on the past only."""
     stop = pd.Timestamp(end) + DAY
     starts = pd.date_range(start, end, freq=every)
@@ -136,7 +145,7 @@ def walk_forward(features: pd.DataFrame, start, end, every: str = "7D") -> pd.Se
     for m0, m1 in zip(starts, [*starts[1:], stop]):
         week = features[(features.index >= m0) & (features.index < m1)]
         if len(week):
-            preds.append(PriceModel().fit(features, before=m0).predict(week))
+            preds.append(PriceModel(columns).fit(features, before=m0).predict(week))
     return pd.concat(preds)
 
 

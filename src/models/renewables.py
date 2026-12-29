@@ -171,7 +171,8 @@ def wind_features(obs: dict, fc: dict, cap: pd.DataFrame, m0: pd.Timestamp) -> p
     for v in WIND_VARS:
         o = obs[v]
         if v in WIND_SPEEDS and both.any():
-            o = o * (fc[v][both].mean() / o[both].mean())
+            # No common hour for a variable: leave it as it is.
+            o = o * (fc[v][both].mean() / o[both].mean()).fillna(1.0)
         x[v] = fc[v].where(np.repeat(is_fc[:, None], o.shape[1], 1), o)
     share = cap.div(cap.sum(axis=1), axis=0)
     sea = [c for c in cap if c.startswith("M")]

@@ -15,6 +15,11 @@ curl_cffi==0.17.1
 certifi==2026.11.20
 python-dotenv==1.2.5
 
+# Weather history of the neighbouring countries (Open-Meteo archive on AWS)
+omfiles==1.2.0
+fsspec==2026.9.0
+s3fs==2026.9.0
+
 # Models
 lightgbm==4.7.0
 xgboost==3.5.0
@@ -23,3 +28,7 @@ xgboost==3.5.0
 matplotlib==3.11.2
 ipykernel==7.4.0
 pytest==9.2.0
+
+# Only for experiments/build_neighbour_sites.py
+pyproj==3.8.0
+openpyxl==3.1.5

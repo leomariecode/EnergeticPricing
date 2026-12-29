@@ -18,7 +18,8 @@ def make_series(end_offset=3, days=420):
     s = pd.DataFrame({
         "wind_estimate": wind, "solar_estimate": solar, "solar_capacity_total": 30000.0, "wind_capacity_total": 25000.0,
         "price": (load - wind - solar) / 500 - 30 + rng.normal(0, 2, len(t)), "load_forecast": load,
-        "gas_price": 30.0, "nuclear_gen_d2": 40000.0, "nuclear_gen_d2_trend": 0.0}, index=t)
+        "gas_price": 30.0, "nuclear_gen_d2": 40000.0, "nuclear_gen_d2_trend": 0.0,
+        **{f"net_{c}": load - wind for c in price.COUNTRIES}}, index=t)
     s.loc[s.index >= today + pd.Timedelta(days=1), "price"] = np.nan
     return s, today
 
@@ -41,7 +42,7 @@ def market(monkeypatch):
 def test_features_only_use_what_is_known_before_the_auction():
     s, today = make_series()
     f = price.add_features(s)
-    assert set(price.COLUMNS) <= set(f) and len(price.COLUMNS) == 37 == len(set(price.COLUMNS))
+    assert set(price.COLUMNS) <= set(f) and len(price.COLUMNS) == 45 == len(set(price.COLUMNS))
     # Changing the prices of day D must not change the variables of day D.
     day = today - pd.Timedelta(days=10)
     fake = s.copy()

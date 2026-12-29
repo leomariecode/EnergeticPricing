@@ -90,7 +90,8 @@ def site_capacity() -> pd.DataFrame:
     return f.pivot_table(index="date", columns="site", values="mw", aggfunc="sum").reindex(columns=s["site"]).fillna(0.0).cumsum()
 
 
-def load_site(site: str, lat: float, lon: float, start: str, end: str, source: str) -> pd.DataFrame:
+def load_site(site: str, lat: float, lon: float, start: str, end: str, source: str,
+              variables=WIND_VARS, cache_dir=None) -> pd.DataFrame:
     day = pd.Timedelta(days=1)
 
     def fetch(s, e):
@@ -104,19 +105,21 @@ def load_site(site: str, lat: float, lon: float, start: str, end: str, source: s
             cutoff = today - loader.METEO_FC_RECENT_DAYS * day
         chunks = []
         if lo <= cutoff:
-            chunks.append(loader._fetch_meteo(old, lat, lon, lo, min(hi, cutoff), suffix, variables=WIND_VARS))
+            chunks.append(loader._fetch_meteo(old, lat, lon, lo, min(hi, cutoff), suffix, variables=variables))
         if hi > cutoff:
             chunks.append(loader._fetch_meteo("https://api.open-meteo.com/v1/forecast", lat, lon,
-                                              max(lo, cutoff + day), hi, suffix, variables=WIND_VARS))
+                                              max(lo, cutoff + day), hi, suffix, variables=variables))
         print(f"[wind {source}] {site}: {s} -> {e} downloaded", flush=True)
         df = pd.concat(chunks).set_index("time").sort_index().asfreq("h")
-        df["wind_gusts_10m"] = df["wind_gusts_10m"].shift(-1)  # max gust of the PREVIOUS hour
+        # Max gust and mean radiation of the PREVIOUS hour.
+        late = [v for v in ("wind_gusts_10m", "shortwave_radiation") if v in df]
+        df[late] = df[late].shift(-1)
         # Direction -> components, otherwise averaging at the clock change makes no sense.
         rad = np.radians(df.pop("wind_direction_100m"))
         df["wind_u"], df["wind_v"] = np.sin(rad), np.cos(rad)
         return loader._clip_days(to_paris_naive(df.dropna(how="all").reset_index()), s, e)
 
-    return cached_series(loader.CACHE_DIR / f"wind_sites_{source}", site, start, end, fetch,
+    return cached_series(cache_dir or loader.CACHE_DIR / f"wind_sites_{source}", site, start, end, fetch,
                          settle_days=loader.ARCHIVE_LAG_DAYS + 1, ttl=loader.METEO_TTL)
 
 
