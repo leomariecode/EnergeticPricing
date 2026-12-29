@@ -57,6 +57,28 @@ def test_cache_ttl_and_failed_fetch(tmp_path):
     assert len(out) == 8 * 24  # an empty API erases nothing
 
 
+def test_cache_waits_for_tomorrow(tmp_path):
+    src = Source("2026-06-15 23:00")
+    get = lambda hours: cached_series(tmp_path, "k", "2026-06-01", "2026-06-18", src, 2, pd.Timedelta(hours=1),
+                                      now=NOW + pd.Timedelta(hours=hours), needs_tomorrow=True)
+    get(0), get(0.1)
+    assert len(src.calls) == 2  # tomorrow is missing: asked again at once
+    src.available = pd.Timestamp("2026-06-16 23:00")
+    get(0.2), get(0.3)
+    assert len(src.calls) == 3  # tomorrow is there: reused
+    get(2)
+    assert len(src.calls) == 4
+
+
+def test_missing_day_is_not_filled_with_the_day_before():
+    t = pd.date_range("2026-11-19 22:00", "2026-11-19 23:45", freq="15min", tz="Europe/Paris")
+    later = pd.date_range("2026-11-21", periods=3, freq="h", tz="Europe/Paris")  # hourly source
+    s = pd.Series(1.0, t.append(later)).rename("price")
+    out = loader._entsoe_frame(s, "15min", "2026-11-19", "2026-11-21").dropna()
+    assert not (out["time"].dt.normalize() == "2026-11-20").any()
+    assert out["time"].between("2026-11-21", "2026-11-21 01:45").sum() == 8
+
+
 def test_paris_time_handles_dst():
     utc = pd.DataFrame({"time": pd.to_datetime(
         ["2024-01-15 12:00", "2024-07-15 12:00", "2024-10-27 00:00", "2024-10-27 01:00"], utc=True),

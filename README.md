@@ -54,6 +54,17 @@ market.predict("2026-12-29", step="1h")      # 24 prices
 market.backtest("2026-11-01", "2026-11-30")  # replays a period
 ```
 
+## Website
+
+Forecast against actual price for a day, a month and the year, plus the year in 3D (D3.js and Three.js).
+
+```bash
+python -m src.web.update                  # forecasts the missing days, adds the published prices
+python -m http.server 8000 -d site        # then open http://localhost:8000
+```
+
+`site/data/` keeps one line per day. A stored forecast is never changed; those made before the auction carry the time they were made, the others are marked as replayed.
+
 ## Repository
 
 ```
@@ -67,6 +78,8 @@ src/models/neighbours.py   step 1 for the neighbouring countries: residual load
 src/models/price.py        step 2: price
 src/models/quarter.py      step 3: quarter-hours within each hour
 src/market/market.py       EnergyMarket: load, learn, predict, backtest
+src/web/update.py          data of the website
+site/                      the website (static)
 experiments/               comparisons behind each choice, and the 2026 replay
 reports/                   diagram and PDF report, with the scripts that build them
 tests/                     includes checks that no future information is used

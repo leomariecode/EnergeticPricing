@@ -6,6 +6,7 @@ experiments/build_neighbour_sites.py.
 """
 from __future__ import annotations
 
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -119,13 +120,29 @@ def load_history() -> pd.DataFrame:
     return out
 
 
-_DOWN = set()  # sources that did not answer: not tried again country after country
+OUTAGE_PAUSE = pd.Timedelta(hours=3)  # a source that did not answer is left alone for this long
+
+
+def _outages() -> dict:
+    # Kept on disk, so that restarting Python does not wait for the same outage again.
+    path = CACHE / "outages.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def _is_down(source: str) -> bool:
+    since = _outages().get(source)
+    return since is not None and pd.Timestamp.now() - pd.Timestamp(since) < OUTAGE_PAUSE
+
+
+def _mark_down(source: str) -> None:
+    CACHE.mkdir(parents=True, exist_ok=True)
+    (CACHE / "outages.json").write_text(json.dumps({**_outages(), source: pd.Timestamp.now().isoformat()}))
 
 
 def _get(url: str, tries: int = 4, **params) -> requests.Response:
     for i in range(1, tries + 1):
         try:
-            r = requests.get(url, params=params, timeout=90)
+            r = requests.get(url, params=params, timeout=90 if tries > 1 else 30)
             if r.status_code == 404:  # nothing over this range
                 return r
             r.raise_for_status()
@@ -143,10 +160,10 @@ def _hourly(d: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
     return loader._clip_days(to_paris_naive(d.rename_axis("time").reset_index()), start, end)
 
 
-def _energy_charts(country: str, start: str, end: str) -> pd.DataFrame:
+def _energy_charts(country: str, start: str, end: str, tries: int = 4) -> pd.DataFrame:
     """Actual output and load (ENTSO-E data served in large blocks by Fraunhofer ISE)."""
     lo, hi = pd.Timestamp(start) - pd.Timedelta(days=1), pd.Timestamp(end) + pd.Timedelta(days=1)
-    r = _get("https://api.energy-charts.info/public_power", country=country.lower(),
+    r = _get("https://api.energy-charts.info/public_power", tries, country=country.lower(),
              start=f"{lo:%Y-%m-%d}", end=f"{hi:%Y-%m-%d}")
     if r.status_code == 404:
         return pd.DataFrame()
@@ -161,9 +178,9 @@ def _energy_charts(country: str, start: str, end: str) -> pd.DataFrame:
     return _hourly(d, start, end).dropna(how="all", subset=["wind_actual", "solar_actual"])
 
 
-def _great_britain(start: str, end: str) -> pd.DataFrame:
+def _great_britain(start: str, end: str, tries: int = 4) -> pd.DataFrame:
     """Actual output and load of Great Britain (one file since 2009, UTC)."""
-    url = _get("https://api.neso.energy/api/3/action/package_show",
+    url = _get("https://api.neso.energy/api/3/action/package_show", tries,
                id="historic-generation-mix").json()["result"]["resources"][0]["url"]
     d = pd.read_csv(url, usecols=["DATETIME", "WIND", "WIND_EMB", "SOLAR", "GENERATION"])
     d.index = pd.to_datetime(d["DATETIME"], utc=True)
@@ -194,19 +211,20 @@ def load_actual(country: str, start: str, end: str) -> pd.DataFrame:
     if country == "GB":
         fetch, chunk = _great_britain, None
     else:
-        fetch, chunk = (lambda s, e: _energy_charts(country, s, e)), 180
+        fetch, chunk = (lambda s, e, tries: _energy_charts(country, s, e, tries)), 180
     source = "NESO" if country == "GB" else "energy-charts"
     stored = (CACHE / "actual" / f"{country}.parquet").exists()
 
     def fetch_or_stored(s, e):
         try:
-            if stored and source in _DOWN:
+            if stored and _is_down(source):
                 raise requests.ConnectionError
-            return fetch(s, e)
-        except requests.RequestException as exc:
-            _DOWN.add(source)
+            return fetch(s, e, 1 if stored else 4)  # one short try when stored data can do
+        except OSError as exc:  # requests and pandas (GB file) network errors
             if not stored:
                 raise
+            if not _is_down(source):
+                _mark_down(source)
             # Only used for training: a few missing recent days do not matter.
             print(f"[neighbours] WARNING: {country} output unavailable ({type(exc).__name__}), using stored data "
                   f"(some days from {s} may be missing).", flush=True)
@@ -230,7 +248,7 @@ def load_load_forecast(country: str, start: str, end: str, freq: str = "1h") -> 
         return loader._entsoe_frame(x.rename("load_forecast"), freq, s, e).dropna()
 
     return cached_series(CACHE / "load_forecast", country if freq == "1h" else f"{country}_{freq}", start, end, fetch, loader.ENTSOE_SETTLE_DAYS,
-                         chunk_days=loader.ENTSOE_CHUNK_DAYS)
+                         ttl=loader.ENTSOE_TTL, chunk_days=loader.ENTSOE_CHUNK_DAYS, needs_tomorrow=True)
 
 
 def download(end: str) -> None:

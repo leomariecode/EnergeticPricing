@@ -39,6 +39,7 @@ ARCHIVE_LAG_DAYS = 6       # safety margin over the ~5-day delay of the Open-Met
 ENTSOE_SETTLE_DAYS = 2     # after that, ENTSO-E prices and forecasts no longer change
 ENTSOE_CHUNK_DAYS = 120    # downloads in 4-month chunks
 METEO_TTL = pd.Timedelta(hours=3)  # lifetime of a cached weather forecast
+ENTSOE_TTL = pd.Timedelta(hours=1)  # lifetime of recent ENTSO-E and gas data
 
 # ENTSO-E API key (Transparency Platform): read from the environment, or from a .env file at
 # the repository root (not versioned, see .env.example).
@@ -222,7 +223,8 @@ def _entsoe_frame(s: pd.Series | pd.DataFrame, freq: str, start: str, end: str) 
     df = s.to_frame() if isinstance(s, pd.Series) else s
     df = df.resample(freq).mean()
     if freq == "15min":
-        df = df.ffill(limit=3)
+        # Within the hour only: a missing day must not start with the last price of the day before.
+        df = df.groupby(df.index.tz_convert("UTC").floor("h")).ffill()
     return _clip_days(to_paris_naive(df.rename_axis("time").reset_index()), start, end)
 
 
@@ -242,7 +244,7 @@ def load_entsoe_data(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
     df = cached_series(
         ENTSOE_CACHE_DIR, f"prices_{freq}", start, end,
         lambda s, e: _query_day_ahead("FR", "price", freq, s, e), ENTSOE_SETTLE_DAYS,
-        chunk_days=ENTSOE_CHUNK_DAYS,
+        ttl=ENTSOE_TTL, chunk_days=ENTSOE_CHUNK_DAYS, needs_tomorrow=True,
     )
     return df if "price" in df else df.assign(price=pd.Series(dtype=float))
 
@@ -261,7 +263,7 @@ def load_entsoe_forecasts(start: str, end: str, freq: str = "1h") -> pd.DataFram
         return _entsoe_frame(x.rename("load_forecast"), freq, s, e).dropna()
 
     df = cached_series(ENTSOE_CACHE_DIR, f"load_{freq}", start, end, fetch, ENTSOE_SETTLE_DAYS,
-                       chunk_days=ENTSOE_CHUNK_DAYS)
+                       ttl=ENTSOE_TTL, chunk_days=ENTSOE_CHUNK_DAYS, needs_tomorrow=True)
     return df if "load_forecast" in df else df.assign(load_forecast=pd.Series(dtype=float))
 
 
@@ -330,7 +332,7 @@ def load_renewable_generation(start: str, end: str) -> pd.DataFrame:
             if first > end:
                 continue
             df = cached_series(ENTSOE_CACHE_DIR, f"generation_{psr}", first, end, fetch,
-                               ENTSOE_SETTLE_DAYS, chunk_days=ENTSOE_CHUNK_DAYS)
+                               ENTSOE_SETTLE_DAYS, ttl=ENTSOE_TTL, chunk_days=ENTSOE_CHUNK_DAYS)
             if "mw" not in df:
                 continue
             mw = out[["time"]].merge(df, on="time", how="left")["mw"]
@@ -377,7 +379,7 @@ def load_gas_price(start: str, end: str, freq: str = "1h") -> pd.DataFrame:
 
     # 10 spare days: weekends and holidays without quotes.
     first = f"{pd.Timestamp(start) - pd.Timedelta(days=10 + GAS_PUBLICATION_LAG_DAYS):%Y-%m-%d}"
-    closes = cached_series(GAS_CACHE_DIR, "ttf_daily", first, end, fetch, settle_days=2)
+    closes = cached_series(GAS_CACHE_DIR, "ttf_daily", first, end, fetch, settle_days=2, ttl=ENTSOE_TTL)
     out = pd.DataFrame({"time": _time_index(start, end, freq)})
     if closes.empty:
         print("[gas] no data received")
@@ -441,7 +443,7 @@ def _nuclear_generation_daily(start: str, end: str) -> pd.Series | None:
 
     first = f"{pd.Timestamp(start) - pd.Timedelta(days=10):%Y-%m-%d}"
     df = cached_series(NUCLEAR_CACHE_DIR, "generation", first, end, fetch, ENTSOE_SETTLE_DAYS,
-                       chunk_days=ENTSOE_CHUNK_DAYS)
+                       ttl=ENTSOE_TTL, chunk_days=ENTSOE_CHUNK_DAYS)
     return None if df.empty else df.set_index("time")["nuclear_gen"].resample("D").mean()
 
 

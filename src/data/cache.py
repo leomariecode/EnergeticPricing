@@ -53,12 +53,15 @@ def cached_series(
     ttl: pd.Timedelta = pd.Timedelta(0),
     now: pd.Timestamp | None = None,
     chunk_days: int | None = None,
+    needs_tomorrow: bool = False,
 ) -> pd.DataFrame:
     """Returns the series over [start, end] (days included), downloading only what is missing.
 
     fetch(start, end) -> DataFrame with 'time' (Paris, naive); may be empty.
     settle_days: age (days) from which data is considered final.
     ttl: how long the provisional part is reused as is.
+    needs_tomorrow: only reuse it if tomorrow is there in full (prices, load forecasts): otherwise
+    ask again, as it may just have been published.
     chunk_days: downloads in chunks, saved one by one (can resume).
     """
     now = pd.Timestamp.now() if now is None else now
@@ -78,6 +81,9 @@ def cached_series(
         if s < meta["start"]:
             todo.append((s, meta["start"] - DAY))
         fresh = e <= meta["end"] and now - meta["written"] < ttl
+        if needs_tomorrow and not store.empty:
+            needed = min(e, now.normalize() + DAY) + pd.Timedelta(hours=23)
+            fresh = fresh and store["time"].max() >= needed
         if e > meta["settled"] and not fresh:
             todo.append((meta["settled"] + DAY, e))
 

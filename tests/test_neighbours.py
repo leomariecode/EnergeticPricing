@@ -93,13 +93,15 @@ def test_source_down_uses_stored_output(monkeypatch, tmp_path, capsys):
     def down(*a):
         raise nb.requests.ConnectionError
     monkeypatch.setattr(nb, "CACHE", tmp_path)
-    monkeypatch.setattr(nb, "_DOWN", set())
     monkeypatch.setattr(nb, "_energy_charts", down)
     with pytest.raises(nb.requests.ConnectionError):  # nothing stored: a real error
         nb.load_actual("DE", "2026-01-01", "2026-01-05")
     t = pd.date_range("2026-01-01", "2026-01-05 23:00", freq="h")
     monkeypatch.setattr(nb, "_energy_charts", lambda *a: pd.DataFrame({"time": t, "wind_actual": 1.0}))
     nb.load_actual("DE", "2026-01-01", "2026-01-05")
-    monkeypatch.setattr(nb, "_energy_charts", down)
+    calls = []
+    monkeypatch.setattr(nb, "_energy_charts", lambda *a: calls.append(a) or down())
     assert len(nb.load_actual("DE", "2026-01-01", "2026-01-08")) == len(t)
     assert "using stored data" in capsys.readouterr().out
+    assert len(nb.load_actual("DE", "2026-01-01", "2026-01-08")) == len(t)
+    assert len(calls) == 1 and calls[0][-1] == 1  # one try, then left alone, even in a new session

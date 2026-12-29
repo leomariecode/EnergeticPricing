@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>French power prices: forecast and actual</title>
+<meta name="description" content="Day-ahead price of electricity in France, every 15 minutes: our forecast against the actual price.">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M18 2 6 18h8l-2 12 14-17h-9z' fill='%23f47230'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
+<script type="importmap">
+{"imports": {"three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.min.js",
+             "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}
+</script>
+<script defer src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="top">
+  <div>
+    <h1>French power prices</h1>
+    <p>Day-ahead price of electricity, forecast before the auction and compared with the actual price.</p>
+  </div>
+  <div class="meta"><span id="updated"></span><button id="theme" type="button">Dark mode</button></div>
+</header>
+
+<p id="message" role="status" hidden></p>
+
+<main id="main" hidden>
+  <section class="tiles" aria-label="Mean error">
+    <div class="tile"><h2 id="tile-day-name"></h2><p class="value" id="tile-day"></p><p class="note" id="tile-day-note"></p></div>
+    <div class="tile"><h2 id="tile-month-name"></h2><p class="value" id="tile-month"></p><p class="note" id="tile-month-note"></p></div>
+    <div class="tile"><h2 id="tile-year-name"></h2><p class="value" id="tile-year"></p><p class="note" id="tile-year-note"></p></div>
+  </section>
+
+  <section class="card" aria-labelledby="day-title">
+    <div class="head">
+      <h2 id="day-title"></h2>
+      <div class="controls">
+        <button type="button" id="day-prev" aria-label="Previous day">←</button>
+        <input type="date" id="day-input" aria-label="Day">
+        <button type="button" id="day-next" aria-label="Next day">→</button>
+        <button type="button" id="day-today">Today</button>
+        <button type="button" id="day-tomorrow">Tomorrow</button>
+      </div>
+    </div>
+    <p class="sub" id="day-sub"></p>
+    <div class="legend" data-legend></div>
+    <div class="chart" id="day-chart"></div>
+    <details><summary>Show as a table</summary><div class="table" id="day-table"></div></details>
+  </section>
+
+  <section class="card" aria-labelledby="month-title">
+    <div class="head">
+      <h2 id="month-title"></h2>
+      <div class="controls">
+        <button type="button" id="month-prev" aria-label="Previous month">←</button>
+        <select id="month-input" aria-label="Month"></select>
+        <button type="button" id="month-next" aria-label="Next month">→</button>
+      </div>
+    </div>
+    <p class="sub">Price of each hour. Click a day to open it above.</p>
+    <div class="legend" data-legend></div>
+    <div class="chart" id="month-chart"></div>
+    <details><summary>Show as a table</summary><div class="table" id="month-table"></div></details>
+  </section>
+
+  <section class="card" aria-labelledby="year-title">
+    <div class="head">
+      <h2 id="year-title"></h2>
+      <div class="controls"><select id="year-input" aria-label="Year"></select></div>
+    </div>
+    <p class="sub">Mean price of each day. Click a day to open it.</p>
+    <div class="legend" data-legend></div>
+    <div class="chart" id="year-chart"></div>
+    <h3>Mean error by month</h3>
+    <p class="sub">Lower is better. Click a month to open it.</p>
+    <div class="legend"><span><i class="box predicted"></i>Our forecast</span><span><i class="box naive"></i>Same price as the day before</span></div>
+    <div class="chart" id="error-chart"></div>
+    <details><summary>Show as a table</summary><div class="table" id="year-table"></div></details>
+  </section>
+
+  <section class="card" aria-labelledby="relief-title">
+    <div class="head">
+      <h2 id="relief-title"></h2>
+      <div class="controls">
+        <div class="switch" role="group" aria-label="Price shown">
+          <button type="button" id="relief-actual" aria-pressed="true">Actual</button>
+          <button type="button" id="relief-predicted" aria-pressed="false">Forecast</button>
+        </div>
+        <button type="button" id="relief-in" aria-label="Zoom in">+</button>
+        <button type="button" id="relief-out" aria-label="Zoom out">−</button>
+        <button type="button" id="relief-reset">Reset view</button>
+      </div>
+    </div>
+    <p class="sub">One slice per day, from midnight to midnight; height is the price of the hour. Drag to turn, click to open a day.</p>
+    <div class="scale" id="relief-scale"></div>
+    <div id="relief"></div>
+  </section>
+
+  <section class="about">
+    <h2>About the forecast</h2>
+    <p>Each forecast uses only what is known before the auction (the day before, 12:00): weather forecasts, expected load, gas, nuclear output and past prices. Official wind and solar forecasts are not used: we estimate them.</p>
+    <p>Days marked “replayed” were computed afterwards with the same rule. Days marked “made in advance” were saved before the auction and never changed. The mean error is the average gap between forecast and actual price, per quarter-hour.</p>
+    <p>Sources: ENTSO-E, Open-Meteo, ODRE, NESO, energy-charts, Yahoo Finance. <a href="https://github.com/leomariecode/EnergeticPricing">Code and method on GitHub</a></p>
+  </section>
+</main>
+<div id="tip" role="status" hidden></div>
+</body>
+</html>
