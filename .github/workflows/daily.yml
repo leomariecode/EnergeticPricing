@@ -5,12 +5,10 @@
 name: Daily forecast
 
 on:
-  schedule:  # UTC; Paris is one hour ahead in winter, two in summer. GitHub may start late.
-    - cron: "12 8 * * *"
-    - cron: "12 9 * * *"   # if the load forecast was not published at the first run
-    - cron: "52 9 * * *"
-    - cron: "12 12 * * *"  # prices
-    - cron: "12 15 * * *"  # prices, if published late
+  # Every hour, because GitHub starts these runs up to 8 hours late. Each one decides what it has to
+  # do (src/web/schedule.py): most stop after a few seconds.
+  schedule:
+    - cron: "12 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -25,9 +23,29 @@ env:
   DATA_REPO: git@github.com:leomariecode/EnergeticPricing-data.git
 
 jobs:
-  update:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 200
+    outputs:
+      go: ${{ steps.plan.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { ref: live, path: live }
+      - id: plan
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            echo "go=yes" >> "$GITHUB_OUTPUT"; exit 0  # started by hand: no waiting
+          fi
+          python3 -m src.web.schedule live/data | tee plan.txt
+          cat plan.txt >> "$GITHUB_OUTPUT"
+          if grep -q '^go=yes' plan.txt; then sleep "$(sed -n 's/^wait=//p' plan.txt)"; fi
+
+  update:
+    needs: plan
+    if: needs.plan.outputs.go == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: actions/checkout@v4
@@ -47,7 +65,12 @@ jobs:
       - name: Data from the private repository, if needed
         env: { DATA_KEY: "${{ secrets.DATA_KEY }}" }
         run: |
-          mkdir -p ~/.ssh && printf '%s\n' "$DATA_KEY" > ~/.ssh/data && chmod 600 ~/.ssh/data
+          mkdir -p ~/.ssh && printf '%s\n' "$DATA_KEY" | tr -d '\r' > ~/.ssh/data && chmod 600 ~/.ssh/data
+          if [ -z "$DATA_KEY" ]; then
+            echo "::error::The secret DATA_KEY is missing or empty"; exit 1
+          elif ! ssh-keygen -y -P "" -f ~/.ssh/data > /dev/null 2>&1; then
+            echo "::error::The secret DATA_KEY is not a valid private key: paste the whole file, BEGIN and END lines included"; exit 1
+          fi
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/data -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           if [ ! -f data/cache/entsoe/prices_1h.parquet ] || ! ls data/ernergy_production/*.csv; then
             git clone --depth 1 "$DATA_REPO" "$RUNNER_TEMP/stored"
@@ -60,7 +83,13 @@ jobs:
         env: { ENTSOE_API_KEY: "${{ secrets.ENTSOE_API_KEY }}" }
         run: |
           mkdir -p site/data && cp live/data/*.json site/data/
+          if [ -z "$ENTSOE_API_KEY" ]; then echo "::error::The secret ENTSOE_API_KEY is missing or empty"; exit 1; fi
           python -m src.web.update
+          # The load forecast may come later in the morning: try again until it is there.
+          while [ "$(python -m src.web.schedule site/data --retry)" = yes ]; do
+            sleep 600
+            python -m src.web.update
+          done
 
       - name: Publish
         run: |
@@ -83,9 +112,8 @@ jobs:
 
       # One copy a week is enough: after a loss, only a few days are downloaded again.
       - name: Weekly copy to the private repository
-        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '12 15 * * *'
         run: |
-          [ "$(date +%u)" = 7 ] || [ "${{ github.event_name }}" = workflow_dispatch ] || exit 0
+          { [ "$(date +%u)" = 7 ] && [ "$(date +%H)" -ge 13 ]; } || [ "${{ github.event_name }}" = workflow_dispatch ] || exit 0
           export GIT_SSH_COMMAND="ssh -i ~/.ssh/data -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
           rm -rf "$RUNNER_TEMP/copy" && mkdir "$RUNNER_TEMP/copy" && cp -r data/cache data/ernergy_production "$RUNNER_TEMP/copy/"
           cd "$RUNNER_TEMP/copy" && git init -q -b main && git add -A

@@ -64,6 +64,8 @@ It updates itself every day ([daily.yml](.github/workflows/daily.yml)):
 2. In the afternoon, it adds the published prices.
 3. It pushes the result to the `live` branch, which Render serves.
 
+GitHub starts scheduled runs up to 8 hours late, so one is launched every hour and decides what to do ([schedule.py](src/web/schedule.py)): one that arrives shortly before 09:12 (Paris) waits, then forecasts; those with nothing to do stop.
+
 A stored forecast is never changed. Those made before the auction carry the time they were made; the others are marked as replayed. The raw data is kept in a private repository, `EnergeticPricing-data`. The workflow needs two secrets: `ENTSOE_API_KEY`, and `DATA_KEY` (SSH key of that repository).
 
 To run it on your computer (does not change the online site):
@@ -87,6 +89,7 @@ src/models/price.py        step 2: price
 src/models/quarter.py      step 3: quarter-hours within each hour
 src/market/market.py       EnergyMarket: load, learn, predict, backtest
 src/web/update.py          data of the website
+src/web/schedule.py        what each hourly run has to do
 site/                      the website (static)
 .github/workflows/         daily update of the website
 experiments/               comparisons behind each choice, and the 2026 replay
