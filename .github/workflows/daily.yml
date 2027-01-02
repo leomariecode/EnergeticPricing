@@ -60,8 +60,8 @@ jobs:
           path: |
             data/cache
             data/ernergy_production
-          key: data-none
-          restore-keys: data-
+          key: data2-none
+          restore-keys: data2-  # change the number to drop the stored copies
       - name: Data from the private repository, if needed
         env: { DATA_KEY: "${{ secrets.DATA_KEY }}" }
         run: |
@@ -108,7 +108,7 @@ jobs:
           path: |
             data/cache
             data/ernergy_production
-          key: data-${{ github.run_id }}-${{ github.run_attempt }}
+          key: data2-${{ github.run_id }}-${{ github.run_attempt }}
 
       # One copy a week is enough: after a loss, only a few days are downloaded again.
       - name: Weekly copy to the private repository

@@ -38,6 +38,9 @@ PRECEDING_HOUR_VARS = ["shortwave_radiation", "precipitation"]
 ARCHIVE_LAG_DAYS = 6       # safety margin over the ~5-day delay of the Open-Meteo archive
 ENTSOE_SETTLE_DAYS = 2     # after that, ENTSO-E prices and forecasts no longer change
 ENTSOE_CHUNK_DAYS = 120    # downloads in 4-month chunks
+METEO_EMPTY_TRIES = 6     # tries when Open-Meteo answers with an empty variable (about 4 min)
+# Never published there 48 h ahead (Shetland, point GB_T05): not a failure.
+METEO_NEVER_PUBLISHED = {(60.26, -1.32): ("wind_gusts_10m",)}
 METEO_TTL = pd.Timedelta(hours=3)  # lifetime of a cached weather forecast
 ENTSOE_TTL = pd.Timedelta(hours=1)  # lifetime of recent ENTSO-E and gas data
 
@@ -194,6 +197,7 @@ def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
         "start_date": f"{start:%Y-%m-%d}", "end_date": f"{end:%Y-%m-%d}",
         "hourly": ",".join(v + suffix for v in variables), "timezone": "GMT",
     }
+    empty_answers = 0
     for attempt in range(1, max_retries + 1):
         try:
             r = requests.get(url, params=params, timeout=120)
@@ -203,12 +207,23 @@ def _fetch_meteo(url, lat, lon, start: pd.Timestamp, end: pd.Timestamp,
             if r.status_code == 200:
                 df = pd.DataFrame(r.json()["hourly"])
                 df["time"] = pd.to_datetime(df["time"], utc=True)
-                return df.rename(columns={v + suffix: v for v in variables})
-            if r.status_code != 429 and r.status_code < 500:
+                df = df.rename(columns={v + suffix: v for v in variables})
+                known = METEO_NEVER_PUBLISHED.get((round(lat, 2), round(lon, 2)), ())
+                empty = [v for v in variables if df[v].isna().all() and v not in known]
+                # Old dates may really lack a variable: keep it as missing. For recent ones it is a
+                # failure of the API: storing it would replace good values.
+                if not empty or end < pd.Timestamp.now().normalize() - pd.Timedelta(days=30):
+                    return df.astype({v: float for v in variables})
+                empty_answers += 1
+                wait, why = 15 * empty_answers, f"empty answer for {', '.join(empty)}"
+                if empty_answers == METEO_EMPTY_TRIES:
+                    raise RuntimeError(f"[weather] {why} ({lat}, {lon}, {start:%Y-%m-%d} -> {end:%Y-%m-%d}). Run again later.")
+            elif r.status_code != 429 and r.status_code < 500:
                 raise RuntimeError(f"[weather] HTTP {r.status_code}: {r.text}")
-            # Free quotas per minute / hour / day: the message says which one.
-            wait = 65 if "inutely" in r.text else 1800 if "aily" in r.text else 300
-            why = f"HTTP {r.status_code} {r.text[:120]}"
+            else:
+                # Free quotas per minute / hour / day: the message says which one.
+                wait = 65 if "inutely" in r.text else 1800 if "aily" in r.text else 300
+                why = f"HTTP {r.status_code} {r.text[:120]}"
         print(f"[weather] {why} - try {attempt}/{max_retries}, waiting {wait}s", flush=True)
         time.sleep(wait)
     raise RuntimeError(f"[weather] failed after {max_retries} tries. Run again: the cache resumes.")

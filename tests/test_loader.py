@@ -182,3 +182,37 @@ def test_capacity_is_scaled_to_the_official_level(monkeypatch):
     total = out.groupby("time")["solar_capacity"].sum()
     assert total.iloc[0] == 100 and abs(total.iloc[1] - 125) < 0.5 and total.iloc[2] == 150
     assert total.iloc[3] == 300 * 0.75  # after the last official level: constant ratio
+
+
+class Answer:
+    status_code = 200
+
+    def __init__(self, direction):
+        self.direction = direction
+
+    def json(self):
+        return {"hourly": {"time": ["2026-01-01T00:00", "2026-01-01T01:00"],
+                           "speed_previous_day2": [1.0, None], "direction_previous_day2": self.direction}}
+
+
+def weather(monkeypatch, answers, days_ago):
+    calls = iter(answers)
+    monkeypatch.setattr(loader.requests, "get", lambda *a, **k: Answer(next(calls)))
+    monkeypatch.setattr(loader.time, "sleep", lambda s: None)
+    day = pd.Timestamp.now().normalize() - pd.Timedelta(days=days_ago)
+    return loader._fetch_meteo("url", 48.0, 2.0, day, day, "_previous_day2", variables=["speed", "direction"])
+
+
+def test_empty_recent_weather_is_asked_again(monkeypatch):
+    d = weather(monkeypatch, [[None, None], [None, None], [90.0, 180.0]], days_ago=1)
+    assert list(d["direction"]) == [90.0, 180.0]
+
+
+def test_empty_recent_weather_is_never_returned(monkeypatch):
+    with pytest.raises(RuntimeError, match="empty answer for direction"):
+        weather(monkeypatch, [[None, None]] * loader.METEO_EMPTY_TRIES, days_ago=1)
+
+
+def test_variable_missing_in_old_weather_is_kept_as_numbers(monkeypatch):
+    d = weather(monkeypatch, [[None, None]], days_ago=400)
+    assert d["direction"].dtype == float and d["direction"].isna().all()
